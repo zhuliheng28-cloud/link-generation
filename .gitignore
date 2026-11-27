@@ -1,0 +1,29 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+
+# macOS metadata & logs
+.DS_Store
+*.log
+
+# Local secrets & runtime configuration
+.env
+.env.local
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime SQLite DB, browser cookie sessions, uploads, exports & screenshots
+data/
+ak_session/
+sessions/
+debug_screenshots/
+_archive_legacy/
+
+# Generated Windows distribution build artifacts
+dist_client/
+mabang_client_win.zip

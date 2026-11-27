@@ -1,0 +1,928 @@
+"""
+Mac Central LAN Hub & Terminal Console for Cross-Border Collection, Quote Calculation,
+Mabang ERP Automation, and AK Dropshipping Publishing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import uuid
+from datetime import datetime
+from email.header import decode_header
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from urllib.parse import quote, urlparse
+
+from aiohttp import web
+
+from config import load_local_env
+from pipeline_worker import detect_platform, execute_mabang_pipeline
+
+load_local_env()
+from quote_engine import (
+    ALLOWED_UPLOAD_EXTENSIONS,
+    DEFAULT_TEMPLATE_PATH,
+    MAX_UPLOAD_BYTES,
+    calculate_quote,
+    export_batch_results_xlsx,
+    export_results_csv_utf8_bom,
+    export_task_quote_xlsx,
+    export_task_quote_xlsx_bytes,
+    generate_batch_template_csv_utf8_bom,
+    generate_batch_template_xlsx_bytes,
+    load_rate_table,
+    parse_uploaded_file,
+)
+from storage import TaskStore
+from win_client_builder import build_client_zip_bytes, sync_dist_client_dir
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(BASE_DIR, "web")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+QUOTES_OUT_DIR = os.path.join(DATA_DIR, "quotes")
+
+# TODO(security): Designed for trusted same-subnet home/office LAN workflows for frictionless
+# Windows <-> Mac collaboration. If exposed outside a private LAN, enable HUB_ACCESS_TOKEN and TLS.
+HUB_ACCESS_TOKEN = os.getenv("HUB_ACCESS_TOKEN", "").strip()
+
+
+def detect_lan_ips() -> List[str]:
+    ips: List[str] = []
+    try:
+        out = subprocess.check_output(["ifconfig"], text=True, errors="replace", timeout=3)
+        for block in re.split(r"(?=^[a-z0-9]+:)", out, flags=re.M):
+            for ip in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", block):
+                if not ip.startswith("127.") and not ip.startswith("198.18.") and ip not in ips:
+                    ips.append(ip)
+    except Exception:
+        pass
+    if not ips:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            cand = s.getsockname()[0]
+            s.close()
+            if cand and not cand.startswith("127."):
+                ips.append(cand)
+        except Exception:
+            pass
+    return ips or ["127.0.0.1"]
+
+
+def validate_http_url(url: Any) -> str:
+    if not isinstance(url, str):
+        raise ValueError("采集地址必须是字符串")
+    clean = url.strip()
+    if not clean or len(clean) > 2048:
+        raise ValueError("采集地址不能为空且长度不能超过 2048")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("请提供合法的 http:// 或 https:// 商品采集地址")
+    return clean
+
+
+def json_utf8(data: Any, status: int = 200) -> web.Response:
+    return web.Response(
+        text=json.dumps(data, ensure_ascii=False),
+        status=status,
+        content_type="application/json",
+        charset="utf-8",
+    )
+
+
+def content_disposition_utf8(filename: str) -> str:
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "download.bin"
+    encoded = quote(filename)
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def decode_mime_filename(raw_name: Optional[str]) -> str:
+    """Decode RFC 2047 (=?utf-8?b?...?=) filenames produced by .NET/PowerShell HttpClient."""
+    name = (raw_name or "").strip()
+    if not name:
+        return "upload.xlsx"
+    if "=?" in name and "?=" in name:
+        try:
+            parts = decode_header(name)
+            decoded_chunks: List[str] = []
+            for chunk, charset in parts:
+                if isinstance(chunk, bytes):
+                    decoded_chunks.append(chunk.decode(charset or "utf-8", errors="replace"))
+                else:
+                    decoded_chunks.append(chunk)
+            joined = "".join(decoded_chunks).strip()
+            if joined:
+                name = joined
+        except Exception:
+            pass
+    # Strip both Unix and Windows path separators before taking basename
+    name = name.replace("\\", "/")
+    return os.path.basename(name) or "upload.xlsx"
+
+
+def _finite_float(val: Any, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} 必须是有效有限数字")
+    return f
+
+
+def safe_path_inside(base_dir: str, target_path: str) -> str:
+    real_base = os.path.realpath(base_dir)
+    real_target = os.path.realpath(target_path)
+    if not real_target.startswith(real_base + os.sep):
+        raise web.HTTPForbidden(text="Forbidden path")
+    return real_target
+
+
+def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Workstation") -> Dict[str, Any]:
+    url = validate_http_url(raw.get("url"))
+    client_name = str(raw.get("client_name") or default_client).strip()[:64] or "Win-Workstation"
+    shipping_template = str(raw.get("shipping_template") or "普货 包邮").strip() or "普货 包邮"
+    category = str(raw.get("category") or "自动判断").strip() or "自动判断"
+    note = str(raw.get("note") or "").strip()[:300]
+    country = str(raw.get("country") or "巴西").strip() or "巴西"
+    preference = str(raw.get("preference") or "普货最低").strip() or "普货最低"
+    exchange_rate = _finite_float(raw.get("exchange_rate") if raw.get("exchange_rate") is not None else 6.8, "汇率")
+    if exchange_rate <= 0:
+        raise ValueError("汇率必须大于 0")
+    margin_pct = _finite_float(raw["margin_pct"] if raw.get("margin_pct") is not None else 20.0, "利润率")
+    if not (0 <= margin_pct < 100):
+        raise ValueError("利润率必须在 0% ~ 99.99% 之间")
+
+    cost_raw = raw.get("cost_cny")
+    weight_raw = raw.get("weight_value") if raw.get("weight_value") is not None else raw.get("weight_g")
+    weight_unit = str(raw.get("weight_unit") or "g").strip().lower()
+    if raw.get("weight_value") is None and raw.get("weight_g") is None and raw.get("weight_kg") is not None:
+        weight_raw = raw.get("weight_kg")
+        weight_unit = "kg"
+
+    direct_quote = raw.get("quote_usd")
+    if direct_quote is not None and str(direct_quote).strip() != "":
+        quote_usd = round(_finite_float(direct_quote, "报价($)"), 2)
+        if quote_usd <= 0:
+            raise ValueError("报价($)必须大于 0")
+        cost_cny = _finite_float(cost_raw, "成本") if cost_raw is not None and str(cost_raw).strip() != "" else None
+        if cost_cny is not None and cost_cny < 0:
+            raise ValueError("产品成本不能为负数")
+        weight_g = None
+        weight_kg = None
+        if weight_raw is not None and str(weight_raw).strip() != "":
+            wv = _finite_float(weight_raw, "重量")
+            if wv > 0:
+                if weight_unit in ("kg", "千克", "公斤"):
+                    weight_kg = round(wv, 4)
+                    weight_g = round(wv * 1000.0, 2)
+                else:
+                    weight_g = round(wv, 2)
+                    weight_kg = round(wv / 1000.0, 4)
+        freight_cny = _finite_float(raw["freight_cny"], "运费") if raw.get("freight_cny") is not None else None
+        profit_cny = _finite_float(raw["profit_cny"], "利润") if raw.get("profit_cny") is not None else None
+        channel = str(raw.get("channel") or "已算好报价")
+        logistics_attr = str(raw.get("logistics_attr") or preference)
+        quote_source = str(raw.get("quote_source") or "direct_quote")
+    else:
+        if cost_raw is None or weight_raw is None or str(cost_raw).strip() == "" or str(weight_raw).strip() == "":
+            raise ValueError("请提供已算好的报价($)，或提供产品成本(CNY)与产品重量以便自动套用报价表计算")
+        cost_cny = _finite_float(cost_raw, "成本")
+        calc = calculate_quote(
+            cost_cny=cost_cny,
+            weight_value=_finite_float(weight_raw, "重量"),
+            weight_unit=weight_unit,
+            exchange_rate=exchange_rate,
+            margin_pct=margin_pct,
+            country=country,
+            preference=preference,
+        )
+        rec = calc["recommended"]
+        inp = calc["input"]
+        quote_usd = rec["quote_usd"]
+        freight_cny = rec["freight_cny"]
+        profit_cny = rec["profit_cny"]
+        channel = rec["channel"]
+        logistics_attr = rec["logistics_attr"]
+        weight_g = inp["weight_g"]
+        weight_kg = inp["weight_kg"]
+        country = inp["country"]
+        quote_source = "auto_calculated"
+
+    return {
+        "client_name": client_name,
+        "url": url,
+        "platform": detect_platform(url),
+        "country": country,
+        "exchange_rate": exchange_rate,
+        "margin_pct": margin_pct,
+        "cost_cny": cost_cny,
+        "weight_g": weight_g,
+        "weight_kg": weight_kg,
+        "preference": preference,
+        "quote_usd": quote_usd,
+        "freight_cny": freight_cny,
+        "profit_cny": profit_cny,
+        "channel": channel,
+        "logistics_attr": logistics_attr,
+        "quote_source": quote_source,
+        "shipping_template": shipping_template,
+        "category": category,
+        "note": note,
+    }
+
+
+@web.middleware
+async def security_headers_middleware(request: web.Request, handler):
+    if HUB_ACCESS_TOKEN and request.path.startswith("/api/"):
+        auth_hdr = request.headers.get("Authorization", "")
+        if auth_hdr != f"Bearer {HUB_ACCESS_TOKEN}":
+            return json_utf8({"error": "未授权访问，请配置正确的访问令牌"}, status=401)
+
+    resp = await handler(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if resp.content_type == "text/html":
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'self'"
+        )
+    return resp
+
+
+# AppKey instances to avoid aiohttp NotAppKeyWarning
+KEY_STORE = web.AppKey("store", TaskStore)
+KEY_WORKER_FN = web.AppKey("worker_fn", object)
+KEY_PORT = web.AppKey("port", int)
+KEY_HEADLESS_MABANG = web.AppKey("headless_mabang", bool)
+KEY_HEADLESS_AK = web.AppKey("headless_ak", bool)
+KEY_TASK_QUEUE = web.AppKey("task_queue", asyncio.Queue)
+KEY_SSE_SUBS = web.AppKey("sse_subscribers", set)
+KEY_WORKER_TASK = web.AppKey("worker_task", object)
+
+
+def create_app(
+    store: Optional[TaskStore] = None,
+    worker_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+    port: int = 8888,
+    headless_mabang: bool = False,
+    headless_ak: bool = True,
+    data_dir: Optional[str] = None,
+    sync_dist_on_startup: Optional[bool] = None,
+) -> web.Application:
+    resolved_data_dir = (
+        data_dir
+        or (os.path.dirname(os.path.abspath(store.db_path)) if store is not None else DATA_DIR)
+    )
+    uploads_dir = os.path.join(resolved_data_dir, "uploads")
+    quotes_out_dir = os.path.join(resolved_data_dir, "quotes")
+    os.makedirs(resolved_data_dir, exist_ok=True)
+    os.makedirs(uploads_dir, exist_ok=True)
+    os.makedirs(quotes_out_dir, exist_ok=True)
+
+    should_sync_dist = (port > 0) if sync_dist_on_startup is None else bool(sync_dist_on_startup)
+
+    app = web.Application(
+        middlewares=[security_headers_middleware],
+        client_max_size=12 * 1024 * 1024,
+    )
+    task_store = store or TaskStore()
+    pipeline_runner = worker_fn or execute_mabang_pipeline
+
+    app[KEY_STORE] = task_store
+    app[KEY_WORKER_FN] = pipeline_runner
+    app[KEY_PORT] = port
+    app[KEY_HEADLESS_MABANG] = headless_mabang
+    app[KEY_HEADLESS_AK] = headless_ak
+    app[KEY_TASK_QUEUE] = asyncio.Queue()
+    app[KEY_SSE_SUBS] = set()
+    app[KEY_WORKER_TASK] = None
+
+    async def broadcast_event(event_kind: str, task: Dict[str, Any]) -> None:
+        subs: Set[asyncio.Queue] = app[KEY_SSE_SUBS]
+        payload = json.dumps({"event": event_kind, "task": task}, ensure_ascii=False)
+        stale = []
+        for q in list(subs):
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                stale.append(q)
+        for q in stale:
+            subs.discard(q)
+
+    async def background_worker() -> None:
+        queue: asyncio.Queue = app[KEY_TASK_QUEUE]
+        print("[Mac-Terminal] 后台采集与刊登工作协程已启动，等待队列任务...")
+        while True:
+            task_id = await queue.get()
+            try:
+                task = task_store.get_task(task_id)
+                if not task or task["status"] == "SUCCESS":
+                    continue
+
+                task = task_store.update_task(
+                    task_id,
+                    status="PROCESSING",
+                    stage_message="正在启动 Mac 浏览器执行马帮采集...",
+                    error=None,
+                )
+                if task:
+                    await broadcast_event("progress", task)
+                print(f"\n[Mac-Terminal] >>> 开始处理 [{task_id}] 来源:{task['client_name']} 报价:${task['quote_usd']} URL:{task['url']}")
+
+                async def on_progress(stage: str, msg: str) -> None:
+                    updated = task_store.update_task(task_id, stage_message=f"[{stage}] {msg}")
+                    if updated:
+                        await broadcast_event("progress", updated)
+
+                result = await pipeline_runner(
+                    target_url=task["url"],
+                    quote_usd=float(task["quote_usd"]),
+                    shipping_template=task.get("shipping_template") or "普货 包邮",
+                    category=task.get("category") or "自动判断",
+                    headless_mabang=app[KEY_HEADLESS_MABANG],
+                    headless_ak=app[KEY_HEADLESS_AK],
+                    on_progress=on_progress,
+                )
+
+                # Save filled quote workbook (.xlsx)
+                prelim_task = dict(task)
+                ak_res = result.get("ak_result") or {}
+                prelim_task["main_sku"] = result.get("main_sku")
+                prelim_task["translated_title"] = result.get("translated_title")
+                prelim_task["ak_product_id"] = ak_res.get("product_id")
+                prelim_task["ak_frontend_url"] = ak_res.get("frontend_url") or ak_res.get("direct_product_url")
+                prelim_task["ak_direct_url"] = ak_res.get("direct_product_url")
+
+                quote_file = safe_path_inside(quotes_out_dir, os.path.join(quotes_out_dir, f"{task_id}.xlsx"))
+                export_task_quote_xlsx(prelim_task, quote_file)
+
+                completed_task = task_store.mark_completed(task_id, result, quote_xlsx_path=quote_file)
+                if completed_task:
+                    await broadcast_event("completed", completed_task)
+                    ak_url = completed_task.get("ak_frontend_url") or completed_task.get("ak_direct_url")
+                    print(f"[Mac-Terminal] [OK] 任务完成 [{task_id}] SKU={completed_task.get('main_sku')} AK链接={ak_url}")
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_msg = str(exc)[:500]
+                print(f"[Mac-Terminal] [ERR] 任务 [{task_id}] 异常: {err_msg}")
+                failed_task = task_store.update_task(
+                    task_id,
+                    status="FAILED",
+                    stage_message="执行失败，可点击重试",
+                    error=err_msg,
+                )
+                if failed_task:
+                    await broadcast_event("failed", failed_task)
+            finally:
+                queue.task_done()
+
+    async def on_startup(the_app: web.Application) -> None:
+        # Restore pending tasks from SQLite
+        for pending in task_store.list_pending_tasks():
+            await the_app[KEY_TASK_QUEUE].put(pending["task_id"])
+        # Pre-generate dist_client files & zip using primary LAN IP (never overwrite with port 0 during tests)
+        if should_sync_dist and the_app[KEY_PORT] > 0:
+            primary_ip = detect_lan_ips()[0]
+            try:
+                sync_dist_client_dir(f"http://{primary_ip}:{the_app[KEY_PORT]}")
+            except Exception as e:
+                print(f"[!] 初始化 Windows 分发包提示: {e}")
+        the_app[KEY_WORKER_TASK] = asyncio.create_task(background_worker())
+
+    async def on_shutdown(the_app: web.Application) -> None:
+        wt = the_app.get(KEY_WORKER_TASK)
+        if wt:
+            wt.cancel()
+            try:
+                await wt
+            except asyncio.CancelledError:
+                pass
+        for q in list(the_app[KEY_SSE_SUBS]):
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+
+    # ---------------- Route Handlers ----------------
+    async def handle_favicon(_request: web.Request) -> web.Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#1d4ed8">'
+            '<rect width="24" height="24" rx="5"/>'
+            '<path d="M12 4L4 8l8 4 8-4-8-4zm-8 8l8 4 8-4M4 16l8 4 8-4" '
+            'stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            "</svg>"
+        )
+        return web.Response(text=svg, content_type="image/svg+xml", charset="utf-8")
+
+    async def handle_index(_request: web.Request) -> web.Response:
+        index_path = safe_path_inside(WEB_DIR, os.path.join(WEB_DIR, "index.html"))
+        with open(index_path, "r", encoding="utf-8") as f:
+            html = f.read()
+        return web.Response(text=html, content_type="text/html", charset="utf-8")
+
+    async def handle_info(request: web.Request) -> web.Response:
+        ips = detect_lan_ips()
+        lan_urls = [f"http://{ip}:{app[KEY_PORT]}" for ip in ips]
+        table = load_rate_table()
+        return json_utf8({
+            "service": "mac-central-collection-hub",
+            "hostname": socket.gethostname(),
+            "lan_ips": ips,
+            "lan_urls": lan_urls,
+            "port": app[KEY_PORT],
+            "template_name": os.path.basename(DEFAULT_TEMPLATE_PATH),
+            "countries": table["countries"],
+            "sse_clients": len(app[KEY_SSE_SUBS]),
+            "request_host": request.host,
+        })
+
+    async def handle_quote_config(_request: web.Request) -> web.Response:
+        table = load_rate_table()
+        return json_utf8({
+            "defaults": table["defaults"],
+            "countries": table["countries"],
+            "channels": table["channels"],
+            "max_weight_g": table["max_weight_g"],
+        })
+
+    async def handle_quote_calculate(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            result = calculate_quote(
+                cost_cny=_finite_float(body["cost_cny"], "成本"),
+                weight_value=_finite_float(body["weight_value"], "重量"),
+                weight_unit=str(body.get("weight_unit") or "g"),
+                exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
+                country=str(body.get("country") or "巴西"),
+                preference=str(body.get("preference") or "普货最低"),
+            )
+            return json_utf8(result)
+        except KeyError as e:
+            return json_utf8({"error": f"缺少必填参数: {e}"}, status=400)
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
+    async def handle_export_preview_xlsx(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            direct_quote = body.get("quote_usd")
+            if direct_quote is not None and str(direct_quote).strip() != "":
+                q_usd = round(_finite_float(direct_quote, "报价($)"), 2)
+                if q_usd <= 0:
+                    raise ValueError("报价($)必须大于 0")
+                task_stub: Dict[str, Any] = {
+                    "task_id": "PREVIEW",
+                    "url": str(body.get("url") or "").strip(),
+                    "country": str(body.get("country") or "巴西").strip() or "巴西",
+                    "exchange_rate": _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                    "margin_pct": _finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
+                    "quote_usd": q_usd,
+                    "channel": "已算好报价",
+                    "logistics_attr": str(body.get("preference") or "普货"),
+                    "quote_source": "direct_quote",
+                }
+            else:
+                calc = calculate_quote(
+                    cost_cny=_finite_float(body["cost_cny"], "成本"),
+                    weight_value=_finite_float(body["weight_value"], "重量"),
+                    weight_unit=str(body.get("weight_unit") or "g"),
+                    exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                    margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
+                    country=str(body.get("country") or "巴西"),
+                    preference=str(body.get("preference") or "普货最低"),
+                )
+                rec = calc["recommended"]
+                inp = calc["input"]
+                task_stub = {
+                    "task_id": "PREVIEW",
+                    "url": str(body.get("url") or "").strip(),
+                    "country": inp["country"],
+                    "exchange_rate": inp["exchange_rate"],
+                    "margin_pct": inp["margin_pct"],
+                    "cost_cny": inp["cost_cny"],
+                    "weight_g": inp["weight_g"],
+                    "weight_kg": inp["weight_kg"],
+                    "preference": inp["preference"],
+                    "quote_usd": rec["quote_usd"],
+                    "freight_cny": rec["freight_cny"],
+                    "profit_cny": rec["profit_cny"],
+                    "channel": rec["channel"],
+                    "logistics_attr": rec["logistics_attr"],
+                    "quote_source": "auto_calculated",
+                }
+            xlsx_bytes = export_task_quote_xlsx_bytes(task_stub)
+            return web.Response(
+                body=xlsx_bytes,
+                headers={
+                    "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "Content-Disposition": content_disposition_utf8("自动填充报价单_新报价表.xlsx"),
+                },
+            )
+        except KeyError as e:
+            return json_utf8({"error": f"缺少必填参数: {e}"}, status=400)
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
+    async def handle_parse_file(request: web.Request) -> web.Response:
+        try:
+            reader = await request.multipart()
+            file_bytes = None
+            raw_filename = ""
+            original_filename = ""
+            fallback_url = ""
+            preference = "普货最低"
+            shipping_template = "普货 包邮"
+            category = "自动判断"
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "fallback_url":
+                    fallback_url = (await part.text(encoding="utf-8")).strip()
+                elif part.name == "original_filename":
+                    original_filename = (await part.text(encoding="utf-8")).strip()
+                elif part.name == "preference":
+                    preference = (await part.text(encoding="utf-8")).strip() or preference
+                elif part.name == "shipping_template":
+                    shipping_template = (await part.text(encoding="utf-8")).strip() or shipping_template
+                elif part.name == "category":
+                    category = (await part.text(encoding="utf-8")).strip() or category
+                elif part.name == "file":
+                    raw_filename = decode_mime_filename(part.filename)
+                    chunks = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                        if len(chunks) > MAX_UPLOAD_BYTES:
+                            return json_utf8({"error": "上传文件超过 10MB 上限"}, status=400)
+                    file_bytes = bytes(chunks)
+
+            if file_bytes is None:
+                return json_utf8({"error": "未检测到上传文件字段 'file'"}, status=400)
+
+            final_filename = decode_mime_filename(original_filename or raw_filename)
+            ext = os.path.splitext(final_filename)[1].lower()
+            if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                return json_utf8({"error": f"仅支持 .xlsm / .xlsx / .csv 文件（收到 {ext or final_filename}）"}, status=400)
+
+            if fallback_url:
+                fallback_url = validate_http_url(fallback_url)
+
+            # Archive uploaded file safely outside web root with UUID name
+            stored_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
+            stored_path = safe_path_inside(uploads_dir, os.path.join(uploads_dir, stored_name))
+            with open(stored_path, "wb") as f:
+                f.write(file_bytes)
+
+            parsed = parse_uploaded_file(
+                final_filename,
+                file_bytes,
+                fallback_url=fallback_url,
+                preference=preference,
+                shipping_template=shipping_template,
+                category=category,
+            )
+            return json_utf8(parsed)
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
+    async def handle_create_task(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            prepared = prepare_task_payload(body)
+            task = task_store.create_task(prepared)
+            await app[KEY_TASK_QUEUE].put(task["task_id"])
+            await broadcast_event("created", task)
+            return json_utf8({"code": 200, "task": task}, status=200)
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
+    async def handle_create_batch(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            default_client = str(body.get("client_name") or "Win-Workstation").strip()
+            raw_items = body.get("items")
+            # PowerShell 5.1 ConvertTo-Json edge case: single-element array may arrive as dict
+            if isinstance(raw_items, dict):
+                raw_items = [raw_items]
+            if not isinstance(raw_items, list) or len(raw_items) == 0:
+                return json_utf8({"error": "批量列表 items 不能为空"}, status=400)
+
+            # Validate all items upfront before creating any task (atomic all-or-nothing validation)
+            prepared_list = [prepare_task_payload(raw_item, default_client=default_client) for raw_item in raw_items]
+
+            created = []
+            for prepared in prepared_list:
+                task = task_store.create_task(prepared)
+                await app[KEY_TASK_QUEUE].put(task["task_id"])
+                await broadcast_event("created", task)
+                created.append(task)
+            return json_utf8({"code": 200, "created": created})
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
+    async def handle_list_tasks(request: web.Request) -> web.Response:
+        try:
+            limit = max(1, min(int(request.query.get("limit", "100")), 500))
+        except ValueError:
+            limit = 100
+        return json_utf8(task_store.list_tasks(limit=limit))
+
+    async def handle_get_task(request: web.Request) -> web.Response:
+        task_id = request.match_info["task_id"]
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        return json_utf8(task)
+
+    async def handle_retry_task(request: web.Request) -> web.Response:
+        task_id = request.match_info["task_id"]
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        if task["status"] == "PROCESSING":
+            return json_utf8({"error": "任务正在执行中，无需重复提交"}, status=409)
+        updated = task_store.requeue_task(task_id)
+        await app[KEY_TASK_QUEUE].put(task_id)
+        if updated:
+            await broadcast_event("progress", updated)
+        return json_utf8({"code": 200, "task": updated})
+
+    async def handle_sync_completed(request: web.Request) -> web.Response:
+        try:
+            since_seq = int(request.query.get("since_seq", "0"))
+        except ValueError:
+            since_seq = 0
+        tasks = task_store.list_completed_since(since_seq=since_seq)
+        latest_seq = max((t.get("completed_seq", 0) for t in tasks), default=since_seq)
+        return json_utf8({"since_seq": since_seq, "latest_seq": latest_seq, "tasks": tasks})
+
+    async def handle_events(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        q: asyncio.Queue = asyncio.Queue(maxsize=100)
+        app[KEY_SSE_SUBS].add(q)
+        try:
+            await resp.write(b": connected\n\n")
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if msg is None:
+                        break
+                    chunk = f"event: task_update\ndata: {msg}\n\n".encode("utf-8")
+                    await resp.write(chunk)
+                except asyncio.TimeoutError:
+                    await resp.write(b": heartbeat\n\n")
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        finally:
+            app[KEY_SSE_SUBS].discard(q)
+        return resp
+
+    async def handle_download_task_quote(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        out_path = safe_path_inside(quotes_out_dir, os.path.join(quotes_out_dir, f"{task_id}.xlsx"))
+        if not os.path.exists(out_path):
+            export_task_quote_xlsx(task, out_path)
+        with open(out_path, "rb") as f:
+            data = f.read()
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Content-Disposition": content_disposition_utf8(f"报价单_{task_id}.xlsx"),
+            },
+        )
+
+    async def handle_export_csv(_request: web.Request) -> web.Response:
+        tasks = task_store.list_tasks(limit=500)
+        csv_bytes = export_results_csv_utf8_bom(tasks)
+        return web.Response(
+            body=csv_bytes,
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": content_disposition_utf8("AK上架结果汇总_UTF8.csv"),
+            },
+        )
+
+    async def handle_export_xlsx(_request: web.Request) -> web.Response:
+        tasks = task_store.list_tasks(limit=500)
+        out_path = safe_path_inside(quotes_out_dir, os.path.join(quotes_out_dir, "batch_summary.xlsx"))
+        export_batch_results_xlsx(tasks, out_path)
+        with open(out_path, "rb") as f:
+            data = f.read()
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Content-Disposition": content_disposition_utf8("AK上架结果汇总.xlsx"),
+            },
+        )
+
+    async def handle_template_xlsm(_request: web.Request) -> web.Response:
+        if not os.path.exists(DEFAULT_TEMPLATE_PATH):
+            return json_utf8({"error": "报价表模板不存在"}, status=404)
+        with open(DEFAULT_TEMPLATE_PATH, "rb") as f:
+            data = f.read()
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": "application/vnd.ms-excel.sheet.macroEnabled.12",
+                "Content-Disposition": content_disposition_utf8("新报价表20230504(3).xlsm"),
+            },
+        )
+
+    async def handle_template_batch_csv(_request: web.Request) -> web.Response:
+        return web.Response(
+            body=generate_batch_template_csv_utf8_bom(),
+            headers={
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": content_disposition_utf8("批量采集上传模板.csv"),
+            },
+        )
+
+    async def handle_template_batch_xlsx(_request: web.Request) -> web.Response:
+        return web.Response(
+            body=generate_batch_template_xlsx_bytes(),
+            headers={
+                "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Content-Disposition": content_disposition_utf8("批量采集上传模板.xlsx"),
+            },
+        )
+
+    async def handle_download_client(request: web.Request) -> web.Response:
+        # Infer the LAN URL so ZIPs downloaded from Windows OR Mac localhost both point to Mac's LAN IP!
+        host_header = request.host or f"{detect_lan_ips()[0]}:{app[KEY_PORT] or 8888}"
+        host_only = host_header.split(":")[0].strip("[]").lower()
+        if host_only in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+            port_part = host_header.rsplit(":", 1)[1] if ":" in host_header else str(app[KEY_PORT] or 8888)
+            host_header = f"{detect_lan_ips()[0]}:{port_part}"
+        scheme = request.scheme or "http"
+        server_url = f"{scheme}://{host_header}"
+        zip_bytes = build_client_zip_bytes(server_url)
+        return web.Response(
+            body=zip_bytes,
+            headers={
+                "Content-Type": "application/zip",
+                "Content-Disposition": content_disposition_utf8("1688采集报价同步客户端_Windows免安装版.zip"),
+            },
+        )
+
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/favicon.ico", handle_favicon)
+    app.router.add_static("/static", WEB_DIR, show_index=False)
+    app.router.add_get("/api/info", handle_info)
+    app.router.add_get("/api/quote/config", handle_quote_config)
+    app.router.add_post("/api/quote/calculate", handle_quote_calculate)
+    app.router.add_post("/api/quote/export-preview.xlsx", handle_export_preview_xlsx)
+    app.router.add_post("/api/quote/parse-file", handle_parse_file)
+    app.router.add_post("/api/tasks", handle_create_task)
+    app.router.add_post("/api/tasks/batch", handle_create_batch)
+    app.router.add_get("/api/tasks", handle_list_tasks)
+    app.router.add_get("/api/tasks/{task_id}", handle_get_task)
+    app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
+    app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
+    app.router.add_get("/api/sync/completed", handle_sync_completed)
+    app.router.add_get("/api/events", handle_events)
+    app.router.add_get("/api/export/results.csv", handle_export_csv)
+    app.router.add_get("/api/export/results.xlsx", handle_export_xlsx)
+    app.router.add_get("/api/template/quote.xlsm", handle_template_xlsm)
+    app.router.add_get("/api/template/batch.csv", handle_template_batch_csv)
+    app.router.add_get("/api/template/batch.xlsx", handle_template_batch_xlsx)
+    app.router.add_get("/download/client.zip", handle_download_client)
+
+    return app
+
+
+async def terminal_console_loop(app: web.Application) -> None:
+    """Interactive Mac terminal console when running in a live TTY."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+    loop = asyncio.get_running_loop()
+    store: TaskStore = app[KEY_STORE]
+    print("[Mac-Terminal] 输入指令可快速操作: status | price <成本> <克重g> | add <url> <成本> <克重g> | help | quit")
+    while True:
+        try:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+            if not line:
+                break
+            cmd = line.strip()
+            if not cmd:
+                continue
+            parts = cmd.split()
+            op = parts[0].lower()
+            if op in ("quit", "exit", "q"):
+                print("[Mac-Terminal] 正在停止服务...")
+                raise KeyboardInterrupt
+            elif op in ("status", "list", "ls"):
+                tasks = store.list_tasks(limit=15)
+                if not tasks:
+                    print("  (当前队列为空)")
+                for t in tasks:
+                    ak = t.get("ak_frontend_url") or "-"
+                    print(f"  {t['task_id']} | {t['status']:10s} | ${t['quote_usd']} | SKU={t.get('main_sku') or '-'} | AK={ak}")
+            elif op == "price" and len(parts) >= 3:
+                try:
+                    res = calculate_quote(float(parts[1]), float(parts[2]), "g")
+                    rec = res["recommended"]
+                    print(f"  -> 推荐报价: ${rec['quote_usd']} | 渠道: {rec['channel']} ({rec['logistics_attr']}) | 运费: ¥{rec['freight_cny']} | 利润: ¥{rec['profit_cny']}")
+                except Exception as e:
+                    print(f"  [!] 算价失败: {e}")
+            elif op == "add" and len(parts) >= 4:
+                try:
+                    prepared = prepare_task_payload({
+                        "client_name": "Mac-Terminal",
+                        "url": parts[1],
+                        "cost_cny": float(parts[2]),
+                        "weight_value": float(parts[3]),
+                        "weight_unit": "g",
+                    })
+                    task = store.create_task(prepared)
+                    await app[KEY_TASK_QUEUE].put(task["task_id"])
+                    print(f"  -> 已入队: {task['task_id']} | 报价 ${task['quote_usd']} ({task['channel']})")
+                except Exception as e:
+                    print(f"  [!] 入队失败: {e}")
+            else:
+                print("  指令: status | price <成本> <克重g> | add <url> <成本> <克重g> | quit")
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            break
+
+
+async def run_server(host: str, port: int, headless_mabang: bool, headless_ak: bool) -> None:
+    app = create_app(port=port, headless_mabang=headless_mabang, headless_ak=headless_ak)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host=host, port=port)
+    await site.start()
+
+    lan_ips = detect_lan_ips()
+    print("\n============================================================")
+    print("  Mac 中央协同服务端已启动 (UTF-8 / LAN 实时同步)")
+    print("============================================================")
+    for ip in lan_ips:
+        print(f"  Windows 浏览器打开工作台 : http://{ip}:{port}")
+        print(f"  Windows 客户端安装包下载 : http://{ip}:{port}/download/client.zip")
+    print(f"  本机调试地址             : http://127.0.0.1:{port}")
+    print(f"  本地客户端同步目录       : {os.path.join(BASE_DIR, 'dist_client')}")
+    print("============================================================\n")
+
+    try:
+        console_task = asyncio.create_task(terminal_console_loop(app))
+        while True:
+            await asyncio.sleep(3600)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        if "console_task" in locals():
+            console_task.cancel()
+        await runner.cleanup()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Mac Central Collection & Quote Sync Server")
+    parser.add_argument("--host", default=os.getenv("SERVER_HOST", "0.0.0.0"), help="Bind host (use 127.0.0.1 for local-only tests)")
+    parser.add_argument("--port", type=int, default=int(os.getenv("SERVER_PORT", "8888")), help="Port number")
+    parser.add_argument("--headless-mabang", action="store_true", help="Run Mabang browser headless")
+    parser.add_argument("--show-ak", action="store_true", help="Show AK browser window instead of headless")
+    args = parser.parse_args()
+
+    try:
+        asyncio.run(run_server(args.host, args.port, args.headless_mabang, not args.show_ak))
+    except KeyboardInterrupt:
+        print("\n[Mac-Terminal] 服务已安全退出。")
+
+
+if __name__ == "__main__":
+    main()

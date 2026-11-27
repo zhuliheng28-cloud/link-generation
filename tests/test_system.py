@@ -1,0 +1,1159 @@
+import ast
+import asyncio
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import zipfile
+
+import aiohttp
+from aiohttp.test_utils import AioHTTPTestCase, TestClient, TestServer
+import openpyxl
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import pipeline_worker
+import quote_engine
+import server
+import storage
+import win_client_builder
+
+
+class QuoteEngineTests(unittest.TestCase):
+    def test_exact_parity_with_excel_macro(self):
+        wb = openpyxl.load_workbook(quote_engine.DEFAULT_TEMPLATE_PATH, data_only=True)
+        ws = wb["Sheet1"]
+        expected = []
+        for r in range(3, 14):
+            expected.append((
+                float(ws.cell(r, 6).value),
+                float(ws.cell(r, 7).value),
+                float(ws.cell(r, 8).value),
+                str(ws.cell(r, 9).value),
+                str(ws.cell(r, 10).value),
+            ))
+        wb.close()
+
+        calc = quote_engine.calculate_quote(
+            cost_cny=65,
+            weight_value=680,
+            weight_unit="g",
+            exchange_rate=6.8,
+            margin_pct=20,
+            country="巴西",
+            preference="普货最低",
+        )
+        channels = calc["channels"]
+        self.assertEqual(len(channels), len(expected))
+        for ch, exp in zip(channels, expected):
+            self.assertAlmostEqual(ch["quote_usd_exact"], exp[0], places=9)
+            self.assertAlmostEqual(ch["freight_cny_exact"], exp[1], places=9)
+            self.assertAlmostEqual(ch["profit_cny_exact"], exp[2], places=9)
+            self.assertEqual(ch["channel"], exp[3])
+            self.assertEqual(ch["logistics_attr"], exp[4])
+
+        # Recommended 普货最低 should be 3CQ-普货 ($28.25)
+        self.assertEqual(calc["recommended"]["channel"], "3CQ-普货")
+        self.assertEqual(calc["recommended"]["quote_usd"], 28.25)
+
+    def test_weight_units_and_fractional_gap(self):
+        c_g = quote_engine.calculate_quote(cost_cny=50, weight_value=500, weight_unit="g")
+        c_kg = quote_engine.calculate_quote(cost_cny=50, weight_value=0.5, weight_unit="kg")
+        self.assertEqual(c_g["recommended"]["quote_usd"], c_kg["recommended"]["quote_usd"])
+
+        # Fractional gram between 200 and 201 should match 201~300 / 201~500 tier cleanly
+        c_gap = quote_engine.calculate_quote(cost_cny=50, weight_value=200.5, weight_unit="g", country="Brazil")
+        self.assertEqual(len(c_gap["channels"]), 11)
+
+    def test_channel_preferences(self):
+        c_bat = quote_engine.calculate_quote(65, 680, preference="带电最低")
+        self.assertTrue("带电" in c_bat["recommended"]["logistics_attr"] or "电池" in c_bat["recommended"]["logistics_attr"])
+        c_spc = quote_engine.calculate_quote(65, 680, preference="特货最低")
+        self.assertIn("特货", c_spc["recommended"]["logistics_attr"])
+        c_named = quote_engine.calculate_quote(65, 680, preference="线路:ED巴西专线")
+        self.assertEqual(c_named["recommended"]["channel"], "ED巴西专线")
+
+    def test_invalid_inputs_rejected(self):
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(-1, 500)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, 0)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, 2500, "g")
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, 500, margin_pct=100)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, 500, exchange_rate=0)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, 500, country="Mars")
+
+    def test_parse_uploaded_xlsm_template_and_gbk_csv(self):
+        with open(quote_engine.DEFAULT_TEMPLATE_PATH, "rb") as f:
+            raw_xlsm = f.read()
+        parsed = quote_engine.parse_uploaded_file("新报价表20230504(3).xlsm", raw_xlsm, fallback_url="https://detail.1688.com/offer/123456.html")
+        self.assertEqual(parsed["format"], "quote_template")
+        self.assertEqual(len(parsed["items"]), 1)
+        self.assertEqual(parsed["items"][0]["quote_usd"], 28.25)
+        self.assertEqual(parsed["items"][0]["weight_g"], 680.0)
+
+        # Modify ONLY C3 (margin_pct=30) without running Excel macro -> engine must detect stale F3 and recalculate!
+        wb_margin = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
+        wb_margin["Sheet1"]["C3"] = 30
+        out_m = io.BytesIO()
+        wb_margin.save(out_m)
+        wb_margin.close()
+        parsed_margin = quote_engine.parse_uploaded_file("margin_only.xlsm", out_m.getvalue(), fallback_url="https://detail.1688.com/offer/777.html")
+        self.assertEqual(parsed_margin["items"][0]["quote_source"], "auto_recalculated")
+        self.assertGreater(parsed_margin["items"][0]["quote_usd"], 28.25)
+
+        # Ambiguous E3=3.0kg (>2.0kg ceiling and <10g) must fail cleanly instead of treating as 3g
+        wb_3kg = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
+        wb_3kg["Sheet1"]["E3"] = 3.0
+        out_3kg = io.BytesIO()
+        wb_3kg.save(out_3kg)
+        wb_3kg.close()
+        with self.assertRaises(ValueError):
+            quote_engine.parse_uploaded_file("too_heavy.xlsm", out_3kg.getvalue())
+
+        # GBK CSV from Windows Excel with full-width Chinese parens `克重（g）` and weight 2.0g must NOT become 2000g
+        csv_text = (
+            "采集地址,产品成本(CNY),克重（g）,利润率(%),汇率,国家,直接报价($),备注\r\n"
+            "https://detail.1688.com/offer/111.html,40,2.0,20,6.8,巴西,,中文测试产品A\r\n"
+            "https://item.taobao.com/item.htm?id=222,,,,,巴西,19.99,=HYPERLINK(\"http://evil\")\r\n"
+        )
+        parsed_gbk = quote_engine.parse_uploaded_file("win_gbk.csv", csv_text.encode("gb18030"))
+        self.assertEqual(len(parsed_gbk["items"]), 2)
+        self.assertEqual(parsed_gbk["items"][0]["weight_g"], 2.0)
+        self.assertEqual(parsed_gbk["items"][0]["note"], "中文测试产品A")
+        self.assertEqual(parsed_gbk["items"][1]["quote_usd"], 19.99)
+
+    def test_upload_security_guards(self):
+        # Unsupported extension
+        with self.assertRaises(ValueError):
+            quote_engine.parse_uploaded_file("evil.exe", b"MZ")
+
+        # File size > 10MB rejected
+        with self.assertRaises(ValueError):
+            quote_engine.parse_uploaded_file("huge.csv", b"a" * (quote_engine.MAX_UPLOAD_BYTES + 10))
+
+        # Exact upper weight boundary 2000g succeeds; 2000.1g fails
+        c_max = quote_engine.calculate_quote(65, 2000, "g")
+        self.assertGreater(len(c_max["channels"]), 0)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(65, 2000.1, "g")
+
+        # NaN / Infinity must be rejected
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(float("nan"), 500)
+        with self.assertRaises(ValueError):
+            quote_engine.calculate_quote(50, float("inf"))
+
+        # Zip path traversal
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, "w") as zf:
+            zf.writestr("../../evil.xml", "<root/>")
+        with self.assertRaises(ValueError):
+            quote_engine.validate_zip_safety(bio.getvalue())
+
+        # XML DTD / XXE payload inside xlsx
+        bio2 = io.BytesIO()
+        with zipfile.ZipFile(bio2, "w") as zf:
+            zf.writestr("xl/workbook.xml", '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><workbook/>')
+        with self.assertRaises(ValueError):
+            quote_engine.validate_zip_safety(bio2.getvalue())
+
+    def test_utf8_bom_csv_and_xlsx_export(self):
+        csv_bytes = quote_engine.export_results_csv_utf8_bom([
+            {
+                "task_id": "T001",
+                "status": "SUCCESS",
+                "client_name": "Win-中文台",
+                "url": "https://detail.1688.com/offer/1.html",
+                "cost_cny": 65,
+                "weight_g": 680,
+                "margin_pct": 20,
+                "exchange_rate": 6.8,
+                "quote_usd": 28.25,
+                "freight_cny": 81.0,
+                "profit_cny": 36.5,
+                "channel": "3CQ-普货",
+                "logistics_attr": "普货",
+                "main_sku": "LHJ123456",
+                "ak_product_id": "556677",
+                "ak_frontend_url": "https://web.akdropshipping.com/akProducts/556677",
+                "updated_at": "2026-11-26 23:00:00",
+            }
+        ])
+        self.assertTrue(csv_bytes.startswith(b"\xef\xbb\xbf"))
+        decoded = csv_bytes.decode("utf-8-sig")
+        self.assertIn("3CQ-普货", decoded)
+        self.assertIn("Win-中文台", decoded)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_xlsx = os.path.join(tmp, "q.xlsx")
+            quote_engine.export_task_quote_xlsx(
+                {
+                    "task_id": "T001",
+                    "cost_cny": 65,
+                    "weight_g": 680,
+                    "weight_kg": 0.68,
+                    "exchange_rate": 6.8,
+                    "margin_pct": 20,
+                    "country": "巴西",
+                    "main_sku": "LHJ123456",
+                    "ak_frontend_url": "https://web.akdropshipping.com/akProducts/556677",
+                    "url": "https://detail.1688.com/offer/1.html",
+                },
+                out_xlsx,
+            )
+            wb = openpyxl.load_workbook(out_xlsx)
+            ws = wb["Sheet1"]
+            self.assertAlmostEqual(float(ws["F3"].value), 28.2508, places=3)
+            self.assertEqual(ws["O3"].value, "https://web.akdropshipping.com/akProducts/556677")
+            wb.close()
+
+            # Specific channel selection (e.g. ED巴西专线) should place that channel in Row 3
+            out_ed = os.path.join(tmp, "q_ed.xlsx")
+            quote_engine.export_task_quote_xlsx(
+                {
+                    "task_id": "T002",
+                    "cost_cny": 65,
+                    "weight_g": 680,
+                    "weight_kg": 0.68,
+                    "exchange_rate": 6.8,
+                    "margin_pct": 20,
+                    "country": "巴西",
+                    "preference": "线路:ED巴西专线",
+                    "channel": "ED巴西专线",
+                    "quote_usd": 29.61,
+                    "quote_source": "auto_calculated",
+                },
+                out_ed,
+            )
+            wb2 = openpyxl.load_workbook(out_ed)
+            self.assertEqual(wb2["Sheet1"]["I3"].value, "ED巴西专线")
+            self.assertAlmostEqual(float(wb2["Sheet1"]["F3"].value), 29.6053, places=3)
+            wb2.close()
+
+            # CSV formula injection neutralization on client_name
+            inj_csv = quote_engine.export_results_csv_utf8_bom([{"task_id": "T003", "client_name": "=CMD|'/C calc'!A0"}]).decode("utf-8-sig")
+            self.assertIn("'=CMD|", inj_csv)
+
+    def test_match_column_excludes_ak_and_reupload_exported_quote_xlsx(self):
+        headers = [
+            "国家", "汇率", "利润率(%)", "产品成本(CNY)", "产品克重(kg)",
+            "报价($)", "运费(CNY)", "利润(CNY)", "物流线路", "物流属性",
+            "总费用(CNY)", "核算利润(CNY)", "任务编号", "主SKU", "AK链接", "采集来源链接",
+        ]
+        idx_url = quote_engine._match_column_index(
+            headers,
+            ["采集来源链接", "来源链接", "采集地址", "商品链接", "1688链接", "链接", "url", "link"],
+            exclude_substrings=["ak链接", "ak前台链接", "ak商品链接"],
+        )
+        self.assertEqual(idx_url, 15)
+
+        # Even if only AK链接 + 自定义来源链接 exist, outer alias loop + exclusion prevents matching AK链接
+        headers2 = ["AK链接", "AK前台链接", "来源链接", "报价($)"]
+        self.assertEqual(
+            quote_engine._match_column_index(
+                headers2,
+                ["采集来源链接", "来源链接", "链接"],
+                exclude_substrings=["ak链接", "ak前台链接"],
+            ),
+            2,
+        )
+        self.assertIsNone(
+            quote_engine._match_column_index(
+                ["AK链接", "AK前台链接"],
+                ["采集来源链接", "来源链接", "链接"],
+                exclude_substrings=["ak链接", "ak前台链接"],
+            )
+        )
+
+        # Export 报价单_Txxxx.xlsx and re-upload without fallback_url -> must extract source 1688 URL, NOT AK链接
+        with tempfile.TemporaryDirectory() as tmp:
+            out_xlsx = os.path.join(tmp, "报价单_T999.xlsx")
+            quote_engine.export_task_quote_xlsx(
+                {
+                    "task_id": "T999",
+                    "cost_cny": 65,
+                    "weight_g": 680,
+                    "weight_kg": 0.68,
+                    "exchange_rate": 6.8,
+                    "margin_pct": 20,
+                    "country": "巴西",
+                    "main_sku": "LHJ123456",
+                    "ak_frontend_url": "https://web.akdropshipping.com/akProducts/556677",
+                    "url": "https://detail.1688.com/offer/123456789.html",
+                },
+                out_xlsx,
+            )
+            with open(out_xlsx, "rb") as f:
+                raw_bytes = f.read()
+            parsed = quote_engine.parse_uploaded_file("报价单_T999.xlsx", raw_bytes)
+            self.assertEqual(len(parsed["items"]), 1)
+            self.assertEqual(parsed["items"][0]["url"], "https://detail.1688.com/offer/123456789.html")
+
+    def test_xlsm_inline_url_and_excel_hyperlink_extraction(self):
+        with open(quote_engine.DEFAULT_TEMPLATE_PATH, "rb") as f:
+            raw_xlsm = f.read()
+
+        # Case 1: Inline text like "链接: https://..." inside a cell
+        wb1 = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
+        wb1["Sheet1"]["K3"] = "链接: https://detail.1688.com/offer/677369913977.html （已核对）"
+        out1 = io.BytesIO()
+        wb1.save(out1)
+        wb1.close()
+        parsed1 = quote_engine.parse_uploaded_file("inline_url.xlsm", out1.getvalue())
+        self.assertEqual(parsed1["items"][0]["url"], "https://detail.1688.com/offer/677369913977.html")
+
+        # Case 2: Clickable Excel cell.hyperlink.target with Chinese display text
+        wb2 = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
+        wb2["Sheet1"]["K3"] = "点击查看1688源商品"
+        wb2["Sheet1"]["K3"].hyperlink = "https://detail.1688.com/offer/99887766.html"
+        out2 = io.BytesIO()
+        wb2.save(out2)
+        wb2.close()
+        parsed2 = quote_engine.parse_uploaded_file("hyperlink_url.xlsm", out2.getvalue())
+        self.assertEqual(parsed2["items"][0]["url"], "https://detail.1688.com/offer/99887766.html")
+
+        # Case 3: Tabular xlsx where 采集地址 cell holds a hyperlink target
+        wb3 = openpyxl.Workbook()
+        ws3 = wb3.active
+        ws3.append(["采集地址", "直接报价($)"])
+        ws3.append(["1688商品链接", 16.5])
+        ws3["A2"].hyperlink = "https://detail.1688.com/offer/55443322.html"
+        out3 = io.BytesIO()
+        wb3.save(out3)
+        wb3.close()
+        parsed3 = quote_engine.parse_uploaded_file("tabular_hl.xlsx", out3.getvalue())
+        self.assertEqual(parsed3["items"][0]["url"], "https://detail.1688.com/offer/55443322.html")
+
+        # Case 4: =HYPERLINK("https://...", "点击") formula in .xlsm (row 24) and tabular .xlsx
+        wb4 = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
+        wb4["Sheet1"]["A24"] = '=HYPERLINK("https://detail.1688.com/offer/77889900.html", "查看1688")'
+        out4 = io.BytesIO()
+        wb4.save(out4)
+        wb4.close()
+        parsed4 = quote_engine.parse_uploaded_file("formula_hl.xlsm", out4.getvalue())
+        self.assertEqual(parsed4["items"][0]["url"], "https://detail.1688.com/offer/77889900.html")
+
+        wb5 = openpyxl.Workbook()
+        ws5 = wb5.active
+        ws5.append(["采集地址", "直接报价($)"])
+        ws5.append(['=HYPERLINK("https://detail.1688.com/offer/11220099.html", "商品")', 21.5])
+        out5 = io.BytesIO()
+        wb5.save(out5)
+        wb5.close()
+        parsed5 = quote_engine.parse_uploaded_file("formula_tabular.xlsx", out5.getvalue())
+        self.assertEqual(parsed5["items"][0]["url"], "https://detail.1688.com/offer/11220099.html")
+
+
+class PipelineHelpersTests(unittest.TestCase):
+    def test_url_and_translation_helpers(self):
+        self.assertEqual(pipeline_worker.detect_platform("https://detail.1688.com/offer/677369913977.html"), "1688")
+        self.assertEqual(pipeline_worker.detect_platform("https://item.taobao.com/item.htm?id=987654321"), "taobao")
+        self.assertEqual(pipeline_worker.extract_source_item_id("https://item.taobao.com/item.htm?id=987654321"), "987654321")
+        self.assertEqual(pipeline_worker.extract_source_item_id("https://www.amazon.com/dp/B09V3KXJPB"), "B09V3KXJPB")
+
+        samples = [
+            "老花贴片+150度",
+            "【豪华防滑款】沥水篮-加高双杆-枪灰",
+            "美围7#",
+            "未知中文规格词",
+            "纯中文测试",
+        ]
+        for idx, s in enumerate(samples, start=1):
+            out = pipeline_worker.translate_option(s, fallback_idx=idx)
+            self.assertFalse(re.search(r"[\u4e00-\u9fff]", out), f"Chinese leaked in {out}")
+            self.assertTrue(len(out) > 0)
+
+        sku_prefix = pipeline_worker.get_product_initials("测试无线耳机", "Wireless Bluetooth Earbuds")
+        self.assertTrue(1 <= len(sku_prefix) <= 5)
+        self.assertTrue(sku_prefix.isascii() and sku_prefix.isupper())
+        self.assertEqual(sku_prefix, "EJ")
+
+    def test_ak_helpers_quote_safe_and_whitespace_shipping(self):
+        import ak_publisher
+
+        class FakeOpt:
+            def __init__(self, txt):
+                self._txt = txt
+            async def inner_text(self):
+                return self._txt
+
+        class FakeLocator:
+            def __init__(self, items):
+                self._items = items
+            async def count(self):
+                return len(self._items)
+            def nth(self, i):
+                return self._items[i]
+            @property
+            def first(self):
+                return self._items[0]
+
+        class FakePage:
+            def locator(self, _sel):
+                return FakeLocator([FakeOpt("普货 包邮"), FakeOpt("特货 包邮")])
+
+        async def _check():
+            chosen = await ak_publisher._pick_shipping_option(FakePage(), "特货包邮")
+            self.assertEqual(await chosen.inner_text(), "特货 包邮")
+            chosen2 = await ak_publisher._pick_shipping_option(FakePage(), "普货包邮")
+            self.assertEqual(await chosen2.inner_text(), "普货 包邮")
+
+        asyncio.run(_check())
+
+    def test_category_inference_and_ak_online_link_excludes_source_url(self):
+        import ak_publisher
+
+        # Verify category inference (both ak_publisher and pipeline_worker)
+        self.assertEqual(pipeline_worker.infer_ak_category("液态硅胶老花镜片贴片", ""), "Reading Glasses")
+        self.assertEqual(
+            ak_publisher.infer_ak_category(
+                "",
+                "Liquid Silicone Reading Glasses Patches, Myopia Lens Stickers, VR Lens Stickers, Diving Mask Lenses, And Plain Sunglasses Lenses, Etc.",
+            ),
+            "Reading Glasses",
+        )
+        self.assertEqual(ak_publisher.infer_ak_category("", "Polarized UV400 Sunglasses"), "Sunglasses")
+        self.assertEqual(ak_publisher.infer_ak_category("纯棉男士T恤", ""), "Clothing")
+        self.assertEqual(ak_publisher.infer_ak_category("", "LED Ring Light"), "Lighting")
+        self.assertEqual(ak_publisher.infer_ak_category("男士钛钢宝石戒指", "Men Gemstone Ring"), "Rings")
+        self.assertEqual(ak_publisher.infer_ak_category("925纯银耳环", "Silver Hoop Earrings"), "Earrings")
+        self.assertEqual(ak_publisher.infer_ak_category("304不锈钢水槽沥水篮", "Stainless Drain Basket"), "Kitchen Storage")
+        self.assertEqual(ak_publisher.infer_ak_category("", "Shockproof iPhone Case"), "Phone Cases")
+        self.assertEqual(ak_publisher.infer_ak_category("未知小百货", "Generic Item"), "Home & Garden")
+
+        # Verify _select_online_title_link excludes "原商品地址" and picks the AK product link
+        class FakeLink:
+            def __init__(self, text, href):
+                self.text = text
+                self.href = href
+
+        class FakeLinkLocator:
+            def __init__(self, links):
+                self._links = links
+            def filter(self, has_text=None, has_not_text=None):
+                res = list(self._links)
+                if has_not_text:
+                    res = [x for x in res if has_not_text not in x.text]
+                if has_text:
+                    res = [x for x in res if has_text.lower() in x.text.lower()]
+                return FakeLinkLocator(res)
+            async def count(self):
+                return len(self._links)
+            @property
+            def first(self):
+                return FakeLinkLocator(self._links[:1])
+            @property
+            def target_link(self):
+                return self._links[0] if self._links else None
+
+        class FakeOnlineRow:
+            def __init__(self, links):
+                self._links = links
+            def locator(self, _sel):
+                return FakeLinkLocator(self._links)
+
+        # Verify _select_category_option multi-word fallback when full phrase has 0 matches
+        class FakeCatInput:
+            def __init__(self, state):
+                self._state = state
+            async def click(self):
+                pass
+            async def fill(self, val):
+                self._state["query"] = val
+
+        class FakeOptLocator:
+            def __init__(self, state, filter_txt=None, is_first=False):
+                self._state = state
+                self._filter_txt = filter_txt
+                self._is_first = is_first
+                self._available = ["Kitchen & Dining", "Home Appliances"]
+            def _matches(self):
+                q = (self._state.get("query") or "").strip().lower()
+                if not q:
+                    return []
+                items = [o for o in self._available if q in o.lower()]
+                if self._filter_txt:
+                    items = [o for o in items if self._filter_txt.lower() in o.lower()]
+                return items[:1] if self._is_first else items
+            async def wait_for(self, state="visible", timeout=2000):
+                if not self._matches():
+                    raise TimeoutError("no match")
+            def filter(self, has_text=None):
+                return FakeOptLocator(self._state, filter_txt=has_text)
+            async def count(self):
+                return len(self._matches())
+            @property
+            def first(self):
+                return FakeOptLocator(self._state, filter_txt=self._filter_txt, is_first=True)
+            async def click(self):
+                m = self._matches()
+                self._state["clicked"] = m[0] if m else None
+
+        class FakeCatPage:
+            def __init__(self):
+                self.state = {"query": "", "clicked": None}
+            def locator(self, _sel):
+                return FakeOptLocator(self.state)
+
+        async def _run_checks():
+            row = FakeOnlineRow([
+                FakeLink("原商品地址", "https://detail.1688.com/offer/677369913977.html"),
+                FakeLink("Men Gemstone Ring Titanium Steel", "https://web.akdropshipping.com/akProducts/112233"),
+            ])
+            picked_loc = await ak_publisher._select_online_title_link(row, ["NoMatchKeyword"])
+            picked = picked_loc.target_link
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.href, "https://web.akdropshipping.com/akProducts/112233")
+            self.assertNotEqual(picked.text, "原商品地址")
+
+            picked_kw_loc = await ak_publisher._select_online_title_link(row, ["Men Gemstone Ring"])
+            self.assertEqual(picked_kw_loc.target_link.href, "https://web.akdropshipping.com/akProducts/112233")
+
+            cat_page = FakeCatPage()
+            chosen_term = await ak_publisher._select_category_option(cat_page, FakeCatInput(cat_page.state), "Kitchen Storage")
+            self.assertEqual(chosen_term, "Kitchen")
+            self.assertEqual(cat_page.state["clicked"], "Kitchen & Dining")
+
+            # Verify detect_login_or_fatal_message stops on 1688 login/captcha alerts and ignores success messages
+            self.assertIsNone(pipeline_worker.detect_login_or_fatal_message(["采集任务已提交", "保存成功"]))
+            self.assertIn("登录", pipeline_worker.detect_login_or_fatal_message(["请先登录1688账号后再采集"]))
+            self.assertIn("验证码", pipeline_worker.detect_login_or_fatal_message(["触发安全验证码，请手动验证"]))
+
+            # Verify _wait_modal_loaded waits for .arco-spin-loading to detach
+            spinner_state = {"detached_waited": False, "count_calls": 0}
+            class FakeSpinnerFirst:
+                async def wait_for(self, state="detached", timeout=15000):
+                    self.assert_state = state
+                    spinner_state["detached_waited"] = (state == "detached")
+                    spinner_state["count_calls"] = 0
+            class FakeSpinnerLoc:
+                async def count(self):
+                    if not spinner_state["detached_waited"]:
+                        return 1
+                    return 0
+                @property
+                def first(self):
+                    return FakeSpinnerFirst()
+            class FakeModal:
+                def locator(self, _sel):
+                    return FakeSpinnerLoc()
+            await ak_publisher._wait_modal_loaded(FakeModal(), timeout_ms=2000)
+            self.assertTrue(spinner_state["detached_waited"])
+
+            # Verify _check_mabang_alerts raises immediately when login is required in .el-message-box
+            class FakeBoxBtn:
+                async def count(self):
+                    return 0
+            class FakeBoxFirst:
+                async def is_visible(self):
+                    return True
+                async def inner_text(self):
+                    return "请先登录1688账号后再试"
+                def locator(self, _sel):
+                    return FakeBoxBtn()
+            class FakeBoxLoc:
+                async def count(self):
+                    return 1
+                @property
+                def first(self):
+                    return FakeBoxFirst()
+            class FakeEmptyLoc:
+                async def count(self):
+                    return 0
+            class FakeAlertFrame:
+                def locator(self, sel):
+                    if "el-message-box" in sel:
+                        return FakeBoxLoc()
+                    return FakeEmptyLoc()
+                async def evaluate(self, _js):
+                    return []
+            class FakeAlertPage:
+                def locator(self, _sel):
+                    return FakeEmptyLoc()
+                async def evaluate(self, _js):
+                    return []
+            with self.assertRaises(RuntimeError) as ctx_err:
+                await pipeline_worker._check_mabang_alerts(FakeAlertFrame(), FakeAlertPage())
+            self.assertIn("登录", str(ctx_err.exception))
+
+            # Verify popup login page in context.pages triggers immediate stop
+            class FakePopupPage:
+                url = "https://login.1688.com/member/signin.htm"
+            class FakePopupCtx:
+                pages = [FakePopupPage()]
+            with self.assertRaises(RuntimeError) as ctx_pop:
+                await pipeline_worker._check_mabang_alerts(FakeAlertPage(), FakeAlertPage(), context=FakePopupCtx())
+            self.assertIn("登录", str(ctx_pop.exception))
+
+            # Verify _select_matched_product ignores stale pre-submit item when allow_existing=False
+            captured = {
+                "677369913977": {"id": "1001", "offerId": "677369913977", "sku": "OLD1001", "gatherUrl": "https://detail.1688.com/offer/677369913977.html"}
+            }
+            self.assertIsNone(
+                pipeline_worker._select_matched_product(
+                    captured,
+                    seen_ids_before_submit={"1001"},
+                    offer_id="677369913977",
+                    target_url="https://detail.1688.com/offer/677369913977.html",
+                    allow_existing=False,
+                )
+            )
+            captured["id:1002"] = {"id": "1002", "offerId": "677369913977", "sku": "NEW1002", "gatherUrl": "https://detail.1688.com/offer/677369913977.html"}
+            picked_new = pipeline_worker._select_matched_product(
+                captured,
+                seen_ids_before_submit={"1001"},
+                offer_id="677369913977",
+                target_url="https://detail.1688.com/offer/677369913977.html",
+                allow_existing=False,
+            )
+            self.assertIsNotNone(picked_new)
+            self.assertEqual(picked_new["id"], "1002")
+
+        asyncio.run(_run_checks())
+
+    def test_ak_playwright_visible_dropdown_and_modal_guards(self):
+        from playwright.async_api import async_playwright
+        import ak_publisher
+
+        html = """
+        <!doctype html><html><body>
+          <div class="arco-trigger-popup" style="display:none">
+            <div class="arco-select-option">普货 包邮</div>
+            <div class="arco-select-option">特货 包邮</div>
+          </div>
+          <div id="categoryId"><input id="cat-inp" type="text"></div>
+          <div class="arco-trigger-popup" style="display:block">
+            <div class="arco-select-option" onclick="window.__picked=this.innerText">Kitchen &amp; Dining</div>
+          </div>
+          <table>
+            <tr class="arco-table-tr">
+              <td><a class="arco-link" href="https://detail.1688.com/offer/677369913977.html">原商品地址</a></td>
+              <td><a class="arco-link" href="https://web.akdropshipping.com/akProducts/554433">Stainless Drain Basket</a></td>
+              <td><a class="arco-link" href="javascript:void(0)">下架</a></td>
+            </tr>
+          </table>
+        </body></html>
+        """
+
+        async def _run():
+            async with async_playwright() as p:
+                try:
+                    browser = await p.chromium.launch(headless=True)
+                except Exception:
+                    browser = await p.chromium.launch(channel="chrome", headless=True)
+                page = await browser.new_page()
+                await page.set_content(html)
+
+                chosen = await ak_publisher._select_category_option(page, page.locator("#cat-inp"), "Kitchen Storage")
+                self.assertEqual(chosen, "Kitchen")
+                self.assertEqual(await page.evaluate("window.__picked"), "Kitchen & Dining")
+
+                link_loc = await ak_publisher._select_online_title_link(page.locator(".arco-table-tr").first, ["NoMatchKeyword"])
+                self.assertEqual(await link_loc.get_attribute("href"), "https://web.akdropshipping.com/akProducts/554433")
+                await browser.close()
+
+        asyncio.run(_run())
+
+    def test_headless_new_flag_and_no_stale_app_js_route(self):
+        import ak_publisher
+
+        captured_calls = []
+
+        class FakeChromium:
+            async def launch_persistent_context(self, **kwargs):
+                captured_calls.append(kwargs)
+                return "FAKE_CTX"
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+        async def _check():
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = await ak_publisher.launch_persistent_browser(FakePlaywright(), tmp, headless=True)
+                self.assertEqual(ctx, "FAKE_CTX")
+                self.assertEqual(captured_calls[-1].get("args"), ["--headless=new"])
+                ctx2 = await ak_publisher.launch_persistent_browser(FakePlaywright(), tmp, headless=False)
+                self.assertEqual(ctx2, "FAKE_CTX")
+                self.assertNotIn("args", captured_calls[-1])
+
+        asyncio.run(_check())
+        # Ensure pipeline_worker does not hijack app.<hash>.js with stale cached JS
+        with open(os.path.join(ROOT_DIR, "pipeline_worker.py"), encoding="utf-8") as f:
+            pw_src = f.read()
+        self.assertNotIn("app_cached.js", pw_src)
+        self.assertNotIn(r"app\.[a-f0-9]+\.js", pw_src)
+
+
+class WindowsBuilderTests(unittest.TestCase):
+    def test_utf8_bom_and_zip_flags(self):
+        files = win_client_builder.get_client_files_map("http://192.0.2.10:8888")
+        # .bat files must be pure ASCII + CRLF
+        for bat_name in ("1_打开工作台并开启自动同步.bat", "2_独立桌面窗口客户端.bat"):
+            raw = files[bat_name]
+            raw.decode("ascii")
+            self.assertIn(b"\r\n", raw)
+
+        # .ps1 and .txt and .csv must have UTF-8 BOM
+        for bom_name in ("win_sync_agent.ps1", "win_client_ui.ps1", "使用说明.txt", "批量采集上传模板.csv"):
+            self.assertTrue(files[bom_name].startswith(b"\xef\xbb\xbf"), f"Missing UTF-8 BOM on {bom_name}")
+
+        # client_gui.py must be valid Python AST and include auto-sync
+        py_src = files["client_gui.py"].decode("utf-8")
+        ast.parse(py_src)
+        self.assertIn("/api/sync/completed", py_src)
+
+        # PS1 scripts must include UTF-8 original_filename, PS 5.1 $null array guards, non-BOM append, and auto category
+        sync_ps1 = files["win_sync_agent.ps1"].decode("utf-8-sig")
+        ui_ps1 = files["win_client_ui.ps1"].decode("utf-8-sig")
+        self.assertIn("original_filename", sync_ps1)
+        self.assertIn("original_filename", ui_ps1)
+        self.assertIn("BackgroundWorker", ui_ps1)
+        self.assertIn("AK链接汇总.csv", ui_ps1)
+        self.assertIn("UTF8Encoding($false)", sync_ps1)
+        self.assertIn("UTF8Encoding($false)", ui_ps1)
+        self.assertIn("Where-Object { $null -ne $_ -and $_.task_id }", sync_ps1)
+        self.assertIn("Where-Object { $null -ne $_ -and $_.task_id }", ui_ps1)
+        self.assertIn("Where-Object { $null -ne $_ }", sync_ps1)
+        self.assertIn("Where-Object { $null -ne $_ }", ui_ps1)
+        self.assertIn("${env:ProgramFiles(x86)}", sync_ps1)
+        self.assertIn("IsSuccessStatusCode", ui_ps1)
+        self.assertIn("自动判断", ui_ps1)
+        self.assertIn('newline=""', py_src)
+
+        # ZIP archive must set UTF-8 flag bit 0x800 on all non-ASCII entries
+        z_bytes = win_client_builder.build_client_zip_bytes("http://192.0.2.10:8888")
+        with zipfile.ZipFile(io.BytesIO(z_bytes), "r") as zf:
+            names = zf.namelist()
+            self.assertIn("win_sync_agent.ps1", names)
+            self.assertIn("模板_新报价表20230504(3).xlsm", names)
+            for info in zf.infolist():
+                if not info.filename.isascii():
+                    self.assertTrue(info.flag_bits & 0x800, f"Missing UTF-8 flag on zip entry {info.filename}")
+
+    def test_repo_engineering_and_no_hardcoded_secrets(self):
+        import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = os.path.join(tmp, ".env")
+            with open(env_file, "w", encoding="utf-8") as f:
+                f.write('# comment\nTEST_CFG_KEY="hello_utf8_中文"\n')
+            os.environ.pop("TEST_CFG_KEY", None)
+            try:
+                config.load_local_env(env_file)
+                self.assertEqual(os.environ.get("TEST_CFG_KEY"), "hello_utf8_中文")
+            finally:
+                os.environ.pop("TEST_CFG_KEY", None)
+
+        for fname in ("config.py", "ak_publisher.py", "pipeline_worker.py", "server.py", "quote_engine.py", "storage.py", "win_client_builder.py"):
+            with open(os.path.join(ROOT_DIR, fname), encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("@@123456", src, f"Hardcoded password leaked in {fname}")
+            self.assertNotIn("a171325.", src, f"Local machine username leaked in {fname}")
+            self.assertNotIn("901067.private.mabangerp.com", src, f"Private tenant URL leaked in {fname}")
+
+
+class StorageAndRecoveryTests(unittest.TestCase):
+    def test_sql_injection_safety_and_restart_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "sqli.db")
+            st = storage.TaskStore(db_path=db_path)
+            t = st.create_task({
+                "client_name": "'; DROP TABLE tasks; --",
+                "url": "https://detail.1688.com/offer/123.html",
+                "quote_usd": 18.88,
+            })
+            self.assertEqual(t["client_name"], "'; DROP TABLE tasks; --")
+            st.update_task(t["task_id"], status="PROCESSING")
+            pending = st.list_pending_tasks()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["status"], "QUEUED")
+
+
+class ServerApiAndBrowserTests(AioHTTPTestCase):
+    async def get_application(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(self.tmp_dir.name, "test.db")
+        self.store = storage.TaskStore(db_path=db_path)
+        self.fail_once = {"flag": False}
+
+        async def fake_worker(
+            target_url,
+            quote_usd=9.99,
+            shipping_template="普货 包邮",
+            category="Reading Glasses",
+            headless_mabang=False,
+            headless_ak=True,
+            on_progress=None,
+        ):
+            if "fail-once" in target_url and not self.fail_once["flag"]:
+                self.fail_once["flag"] = True
+                raise RuntimeError("模拟瞬时网络超时")
+            if on_progress:
+                await on_progress("MABANG_COLLECT", "测试采集入库中")
+            await asyncio.sleep(0.05)
+            return {
+                "main_sku": "LHJ888666",
+                "translated_title": "Test Product Title",
+                "ak_result": {
+                    "status": "SUCCESS",
+                    "product_id": "998877",
+                    "price_usd": f"{float(quote_usd):.2f}",
+                    "frontend_url": "https://web.akdropshipping.com/akProducts/998877",
+                    "direct_product_url": "https://web.akdropshipping.com/akProducts/998877",
+                },
+                "status": "SUCCESS",
+            }
+
+        return server.create_app(
+            store=self.store,
+            worker_fn=fake_worker,
+            port=0,
+            data_dir=self.tmp_dir.name,
+            sync_dist_on_startup=False,
+        )
+
+    async def tearDownAsync(self):
+        await super().tearDownAsync()
+        self.tmp_dir.cleanup()
+
+    async def test_api_flow_utf8_and_security(self):
+        # 1. Verify HTML & CSP & UTF-8 headers
+        r_idx = await self.client.get("/")
+        self.assertEqual(r_idx.status, 200)
+        self.assertIn("charset=utf-8", r_idx.headers.get("Content-Type", "").lower())
+        self.assertEqual(r_idx.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r_idx.headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("default-src 'self'", r_idx.headers.get("Content-Security-Policy", ""))
+
+        # 2. Reject javascript: URL
+        r_bad = await self.client.post("/api/tasks", json={"url": "javascript:alert(1)", "quote_usd": 10})
+        self.assertEqual(r_bad.status, 400)
+
+        # 3. Submit Taobao URL with auto quote calc (cost=65, weight=680g -> $28.25)
+        r_sub = await self.client.post(
+            "/api/tasks",
+            json={
+                "client_name": "Win-测试机器",
+                "url": "https://item.taobao.com/item.htm?id=776655",
+                "cost_cny": 65,
+                "weight_value": 680,
+                "weight_unit": "g",
+                "note": "<script>alert(1)</script>",
+            },
+        )
+        self.assertEqual(r_sub.status, 200)
+        sub_json = await r_sub.json()
+        task_id = sub_json["task"]["task_id"]
+        self.assertEqual(sub_json["task"]["quote_usd"], 28.25)
+        self.assertEqual(sub_json["task"]["platform"], "taobao")
+
+        # Wait for fake_worker completion
+        completed_task = None
+        for _ in range(40):
+            r_get = await self.client.get(f"/api/tasks/{task_id}")
+            t = await r_get.json()
+            if t["status"] == "SUCCESS":
+                completed_task = t
+                break
+            await asyncio.sleep(0.05)
+        self.assertIsNotNone(completed_task)
+        self.assertEqual(completed_task["main_sku"], "LHJ888666")
+        self.assertEqual(completed_task["ak_frontend_url"], "https://web.akdropshipping.com/akProducts/998877")
+
+        # 4. Incremental sync endpoint for Windows agent
+        r_sync = await self.client.get("/api/sync/completed?since_seq=0")
+        sync_json = await r_sync.json()
+        self.assertEqual(len(sync_json["tasks"]), 1)
+        self.assertEqual(sync_json["tasks"][0]["task_id"], task_id)
+
+        # 5. Export UTF-8 BOM CSV and filled quote.xlsx
+        r_csv = await self.client.get("/api/export/results.csv")
+        self.assertEqual(r_csv.status, 200)
+        raw_csv = await r_csv.read()
+        self.assertTrue(raw_csv.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("Win-测试机器", raw_csv.decode("utf-8-sig"))
+
+        r_xlsx = await self.client.get(f"/api/tasks/{task_id}/quote.xlsx")
+        self.assertEqual(r_xlsx.status, 200)
+        wb = openpyxl.load_workbook(io.BytesIO(await r_xlsx.read()))
+        self.assertEqual(wb["Sheet1"]["O3"].value, "https://web.akdropshipping.com/akProducts/998877")
+        wb.close()
+
+        # 6. Path traversal rejection
+        r_trav = await self.client.get("/api/tasks/..%2F..%2Fetc%2Fpasswd/quote.xlsx")
+        self.assertIn(r_trav.status, (400, 403, 404))
+
+        # 7. Single-item dict batch normalization (PS 5.1 edge case)
+        r_batch = await self.client.post(
+            "/api/tasks/batch",
+            json={
+                "client_name": "Win-PS",
+                "items": {"url": "https://detail.1688.com/offer/555.html", "quote_usd": 12.5},
+            },
+        )
+        self.assertEqual(r_batch.status, 200)
+        self.assertEqual(len((await r_batch.json())["created"]), 1)
+
+        # 8. Download client.zip resolves localhost to LAN IP (never 127.0.0.1)
+        r_zip = await self.client.get("/download/client.zip", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(r_zip.status, 200)
+        with zipfile.ZipFile(io.BytesIO(await r_zip.read())) as zf:
+            self.assertIn("win_sync_agent.ps1", zf.namelist())
+            cfg_obj = json.loads(zf.read("config.json").decode("utf-8"))
+            self.assertNotIn("127.0.0.1", cfg_obj["server_url"])
+            self.assertTrue(cfg_obj["server_url"].endswith(":8888"))
+
+        # 9. Multipart upload /api/quote/parse-file with GBK CSV AND RFC2047 .NET filename encoding
+        form = aiohttp.FormData()
+        csv_gbk = "采集地址,产品成本(CNY),克重(g)\r\nhttps://detail.1688.com/offer/333.html,65,680\r\n".encode("gb18030")
+        form.add_field("file", csv_gbk, filename="batch_gbk.csv", content_type="text/csv")
+        r_up = await self.client.post("/api/quote/parse-file", data=form)
+        self.assertEqual(r_up.status, 200)
+        up_json = await r_up.json()
+        self.assertEqual(up_json["items"][0]["quote_usd"], 28.25)
+
+        from email.header import Header
+        b64_fn = Header("新报价表20230504(3).xlsm", "utf-8").encode()
+        with open(quote_engine.DEFAULT_TEMPLATE_PATH, "rb") as tf:
+            xlsm_bytes = tf.read()
+        raw_mp = (
+            b"--winboundary\r\n"
+            + f'Content-Disposition: form-data; name="file"; filename="{b64_fn}"\r\n\r\n'.encode("ascii")
+            + xlsm_bytes
+            + b"\r\n--winboundary\r\n"
+            + b'Content-Disposition: form-data; name="category"\r\n\r\nKitchen Rack'
+            + b"\r\n--winboundary--\r\n"
+        )
+        r_win_mp = await self.client.post(
+            "/api/quote/parse-file",
+            data=raw_mp,
+            headers={"Content-Type": "multipart/form-data; boundary=winboundary"},
+        )
+        self.assertEqual(r_win_mp.status, 200)
+        win_json = await r_win_mp.json()
+        self.assertEqual(win_json["filename"], "新报价表20230504(3).xlsm")
+        self.assertEqual(win_json["items"][0]["category"], "Kitchen Rack")
+
+        # 9b. Atomic batch validation (item 2 invalid -> 0 tasks added) + limit=abc safety + NaN rejection + export preview
+        before_cnt = len(await (await self.client.get("/api/tasks?limit=abc")).json())
+        r_atomic = await self.client.post(
+            "/api/tasks/batch",
+            json={
+                "items": [
+                    {"url": "https://detail.1688.com/offer/999.html", "quote_usd": 12.0},
+                    {"url": "javascript:alert(1)", "quote_usd": 12.0},
+                ]
+            },
+        )
+        self.assertEqual(r_atomic.status, 400)
+        after_cnt = len(await (await self.client.get("/api/tasks")).json())
+        self.assertEqual(before_cnt, after_cnt)
+
+        r_nan = await self.client.post(
+            "/api/quote/calculate",
+            data='{"cost_cny": NaN, "weight_value": 500}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(r_nan.status, 400)
+
+        r_prev = await self.client.post(
+            "/api/quote/export-preview.xlsx",
+            json={"cost_cny": 65, "weight_value": 680, "weight_unit": "g"},
+        )
+        self.assertEqual(r_prev.status, 200)
+        wb_prev = openpyxl.load_workbook(io.BytesIO(await r_prev.read()))
+        self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 28.2508, places=3)
+        wb_prev.close()
+
+        # 10. Failure & Retry flow
+        r_f = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/fail-once.html", "quote_usd": 15})
+        fail_tid = (await r_f.json())["task"]["task_id"]
+        for _ in range(40):
+            t_cur = await (await self.client.get(f"/api/tasks/{fail_tid}")).json()
+            if t_cur["status"] == "FAILED":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(t_cur["status"], "FAILED")
+        r_ret = await self.client.post(f"/api/tasks/{fail_tid}/retry")
+        self.assertEqual(r_ret.status, 200)
+        for _ in range(40):
+            t_cur = await (await self.client.get(f"/api/tasks/{fail_tid}")).json()
+            if t_cur["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(t_cur["status"], "SUCCESS")
+
+
+class PlaywrightWebUITests(unittest.TestCase):
+    def test_web_ui_end_to_end_with_real_browser(self):
+        from playwright.async_api import async_playwright
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = os.path.join(tmp, "ui.db")
+                store = storage.TaskStore(db_path=db_path)
+
+                async def ui_fake_worker(**kwargs):
+                    if kwargs.get("on_progress"):
+                        await kwargs["on_progress"]("AK_DONE", "完成")
+                    await asyncio.sleep(0.1)
+                    return {
+                        "main_sku": "LHJ999111",
+                        "translated_title": "UI Verified Product",
+                        "ak_result": {
+                            "status": "SUCCESS",
+                            "product_id": "889900",
+                            "price_usd": f"{float(kwargs['quote_usd']):.2f}",
+                            "frontend_url": "https://web.akdropshipping.com/akProducts/889900",
+                            "direct_product_url": "https://web.akdropshipping.com/akProducts/889900",
+                        },
+                    }
+
+                app = server.create_app(
+                    store=store,
+                    worker_fn=ui_fake_worker,
+                    port=0,
+                    data_dir=tmp,
+                    sync_dist_on_startup=False,
+                )
+                runner = aiohttp.web.AppRunner(app)
+                await runner.setup()
+                site = aiohttp.web.TCPSite(runner, host="127.0.0.1", port=0)
+                await site.start()
+                port = site._server.sockets[0].getsockname()[1]
+                base_url = f"http://127.0.0.1:{port}"
+
+                console_errors = []
+                page_errors = []
+
+                async with async_playwright() as p:
+                    try:
+                        browser = await p.chromium.launch(headless=True)
+                    except Exception:
+                        browser = await p.chromium.launch(channel="chrome", headless=True)
+                    page = await browser.new_page(viewport={"width": 1366, "height": 860})
+                    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                    await page.goto(base_url, wait_until="domcontentloaded")
+                    await page.locator("#sse-pill[data-state='connected']").wait_for(state="visible", timeout=5000)
+
+                    # Verify initial quote preview calculates $28.25
+                    await page.locator("#preview-quote-usd").wait_for(state="visible")
+                    await asyncio.sleep(0.4)
+                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$28.25")
+
+                    # Verify weight > 2000g marks aria-invalid=true and clears when valid
+                    await page.locator("#weight-val").fill("2500")
+                    await page.locator("#weight-val").blur()
+                    self.assertEqual(await page.locator("#weight-val").get_attribute("aria-invalid"), "true")
+
+                    # Change cost & weight and verify live preview updates
+                    await page.locator("#cost-cny").fill("100")
+                    await page.locator("#weight-val").fill("300")
+                    await page.locator("#weight-val").blur()
+                    await asyncio.sleep(0.5)
+                    self.assertEqual(await page.locator("#weight-val").get_attribute("aria-invalid"), "false")
+                    updated_price = (await page.locator("#preview-quote-usd").inner_text()).strip()
+                    self.assertNotEqual(updated_price, "$28.25")
+                    self.assertTrue(updated_price.startswith("$"))
+
+                    # Submit task with XSS payload in note to verify safe textContent rendering
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/677369913977.html")
+                    await page.locator("#task-note").fill('<img src="x" onerror="window.__xss=1">')
+                    await page.locator("#btn-submit-manual").click()
+
+                    # Wait for SSE live sync to render AK link without page reload
+                    ak_link = page.locator('a[href="https://web.akdropshipping.com/akProducts/889900"]').first
+                    await ak_link.wait_for(state="visible", timeout=8000)
+
+                    # Verify popover toast appears in bottom-right (NOT stranded at 0,0) and stacks without overlap
+                    await page.locator("#tasks-tbody button:has-text('复制 AK 链接')").first.click()
+                    await asyncio.sleep(0.2)
+                    toast_rects = await page.evaluate("""() => {
+                        return Array.from(document.querySelectorAll('.toast-item')).map(n => {
+                            const r = n.getBoundingClientRect();
+                            return {x: r.x, y: r.y, bottom: r.bottom, right: r.right};
+                        });
+                    }""")
+                    self.assertGreaterEqual(len(toast_rects), 2)
+                    for tr in toast_rects:
+                        self.assertGreater(tr["x"], 800)
+                        self.assertGreater(tr["y"], 400)
+                    self.assertGreater(abs(toast_rects[0]["y"] - toast_rects[1]["y"]), 30)
+
+                    # Verify switching to direct mode submits even if auto-calc inputs were invalid before switch
+                    await page.locator("#cost-cny").fill("abc")
+                    await page.locator('input[name="quote_mode"][value="direct"]').check()
+                    await page.locator("#direct-price").fill("19.99")
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/112233.html")
+                    await page.locator("#btn-submit-manual").click()
+                    await asyncio.sleep(0.5)
+                    self.assertGreaterEqual(await page.locator("#tasks-tbody tr").count(), 2)
+
+                    # Verify XSS never executed and no injected img elements exist
+                    self.assertIsNone(await page.evaluate("() => window.__xss || null"))
+                    self.assertEqual(await page.locator("#tasks-tbody img").count(), 0)
+
+                    # Verify single <h1> per page and <h2> inside <dialog id="detail-dialog">, plus default "自动判断"
+                    self.assertEqual(await page.locator("h1").count(), 1)
+                    self.assertEqual(await page.locator("#detail-dialog h2#detail-title").count(), 1)
+                    self.assertEqual(await page.locator("#ak-category").input_value(), "自动判断")
+                    self.assertEqual(await page.locator("#upload-category").input_value(), "自动判断")
+
+                    # Open detail <dialog> and close via close button
+                    await page.locator('#tasks-tbody button:has-text("明细")').first.click()
+                    await page.locator("#detail-dialog[open]").wait_for(state="visible")
+                    await page.locator('#detail-dialog button:has-text("关闭")').click()
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(await page.locator("#detail-dialog[open]").count(), 0)
+
+                    # Switch to Tab 2: Upload 《新报价表20230504(3).xlsm》 with fallback URL & custom category, preview & batch submit
+                    await page.locator("#tab-upload").click()
+                    await page.locator("#upload-file-input").set_input_files(quote_engine.DEFAULT_TEMPLATE_PATH)
+                    await page.locator("#upload-fallback-url").fill("https://detail.1688.com/offer/897028855732.html")
+                    await page.locator("#upload-category").fill("Kitchen Storage")
+                    await page.locator("#upload-shipping-template").fill("特货 包邮")
+                    await page.locator("#btn-parse-file").click()
+                    await page.locator("#upload-preview-area:not([hidden])").wait_for(state="visible", timeout=5000)
+                    # Choosing a different file must reset stale parsed preview & disable batch submit
+                    diff_csv = os.path.join(tmp, "other_batch.csv")
+                    with open(diff_csv, "w", encoding="utf-8-sig") as f_csv:
+                        f_csv.write("采集地址,直接报价($)\r\nhttps://detail.1688.com/offer/123.html,15.5\r\n")
+                    await page.locator("#upload-file-input").set_input_files(diff_csv)
+                    self.assertTrue(await page.locator("#btn-submit-batch").is_disabled())
+                    self.assertTrue(await page.locator("#upload-preview-area").is_hidden())
+
+                    # Re-select original xlsm, re-parse, and submit batch
+                    await page.locator("#upload-file-input").set_input_files(quote_engine.DEFAULT_TEMPLATE_PATH)
+                    await page.locator("#btn-parse-file").click()
+                    await page.locator("#upload-preview-area:not([hidden])").wait_for(state="visible", timeout=5000)
+                    await page.locator("#btn-submit-batch").click()
+                    await asyncio.sleep(0.5)
+                    self.assertGreaterEqual(await page.locator("#tasks-tbody tr").count(), 3)
+                    # Verify via fetch in page context that default 自动判断 and Kitchen Storage override both propagated
+                    cats = await page.evaluate("async () => (await (await fetch('/api/tasks')).json()).map(t => t.category)")
+                    self.assertIn("自动判断", cats)
+                    self.assertIn("Kitchen Storage", cats)
+
+                    await browser.close()
+                await runner.cleanup()
+
+                self.assertEqual(console_errors, [], f"Browser console errors: {console_errors}")
+                self.assertEqual(page_errors, [], f"Browser page errors: {page_errors}")
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

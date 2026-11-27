@@ -1,0 +1,815 @@
+import asyncio
+import os
+import random
+import re
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlparse
+from playwright.async_api import async_playwright
+
+from ak_publisher import execute_ak_pipeline, infer_ak_category, launch_persistent_browser
+from config import load_local_env
+
+load_local_env()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MABANG_SESSION_DIR = os.path.abspath(
+    os.getenv("MABANG_SESSION_DIR") or os.path.join(BASE_DIR, "sessions", "mabang_session")
+)
+DATA_COLLECT_URL = os.getenv("MABANG_COLLECT_URL", "").strip()
+SCREENSHOTS_DIR = os.path.join(BASE_DIR, "debug_screenshots")
+
+# 属性选项精简翻译对照字典
+OPTION_TRANSLATIONS = {
+    "【升级防滑款】沥水篮带杆-枪灰": "Upgraded Non-slip with Rod - Gun Grey",
+    "【升级防滑款】沥水篮带杆-白色": "Upgraded Non-slip with Rod - White",
+    "【升级防滑款】沥水篮带杆-雅黑": "Upgraded Non-slip with Rod - Matte Black",
+    "【升级防滑款】304不锈钢沥水篮带杆": "Upgraded Non-slip 304 Stainless with Rod",
+    "【升级款】不锈钢沥水篮带杆-本色": "Upgraded Stainless with Rod - Silver",
+    "【升级A款】沥水篮带杆-枪灰": "Upgraded A with Rod - Gun Grey",
+    "【豪华防滑款】沥水篮-加高双杆-枪灰": "Deluxe Non-slip High Double Rod - Gun Grey",
+    "【豪华防滑款】沥水篮-加高双杆-白色": "Deluxe Non-slip High Double Rod - White",
+    "【豪华防滑款】沥水篮-加高双杆-雅黑": "Deluxe Non-slip High Double Rod - Matte Black",
+    "【豪华防滑款】304不锈钢沥水篮-加高双杆": "Deluxe Non-slip High Double Rod - 304 Stainless",
+    "【豪华款】不锈钢沥水篮-加高双杆-本色": "Deluxe Stainless High Double Rod - Silver",
+    "【旗舰防滑款】沥水篮-加高带挂钩-枪灰": "Flagship Non-slip High with Hooks - Gun Grey",
+    "【旗舰防滑款】沥水篮-加高带挂钩-雅黑": "Flagship Non-slip High with Hooks - Matte Black",
+    "【旗舰防滑款】沥水篮-加高带挂钩-白色": "Flagship Non-slip High with Hooks - White",
+    "【经典防滑款】沥水篮-枪灰": "Classic Non-slip - Gun Grey",
+    "【经典防滑款】沥水篮-白色": "Classic Non-slip - White",
+    "【经典防滑款】沥水篮-雅黑": "Classic Non-slip - Matte Black",
+    "【经典防滑款】304不锈钢沥水篮": "Classic Non-slip - 304 Stainless",
+    "【经典款】不锈钢沥水篮-本色": "Classic Stainless - Silver",
+}
+
+WORD_MAP = {
+    # 颜色
+    "黑色": "Black", "黑": "Black",
+    "白色": "White", "白": "White",
+    "灰色": "Grey", "灰": "Grey",
+    "枪灰": "Gun Grey", "枪黑": "Gun Black",
+    "雅黑": "Matte Black", "磨砂黑": "Matte Black",
+    "本色": "Silver", "银色": "Silver", "银": "Silver",
+    "金色": "Gold", "金": "Gold", "玫瑰金": "Rose Gold",
+    "钢色": "Steel", "钢": "Steel", "白钢": "Silver Steel", "钛钢": "Titanium Steel",
+    "粉色": "Pink", "粉": "Pink", "肤色": "Nude",
+    "红色": "Red", "红": "Red", "蓝色": "Blue", "蓝": "Blue",
+    "绿色": "Green", "绿": "Green", "黄色": "Yellow", "黄": "Yellow",
+    "棕色": "Brown", "咖啡色": "Coffee", "卡其色": "Khaki",
+    "透明": "Clear", "米色": "Beige", "紫色": "Purple",
+    # 宝石/材质
+    "红宝石": "Red Gemstone", "蓝宝石": "Blue Gemstone", "绿宝石": "Green Gemstone",
+    "黑宝石": "Black Gemstone", "宝石": "Gemstone",
+    "304不锈钢": "304 Stainless", "不锈钢": "Stainless Steel", "硅胶": "Silicone",
+    "液态硅胶": "Liquid Silicone", "铝合金": "Aluminum", "纯棉": "Cotton", "皮革": "Leather",
+    # 款式与常见电商词
+    "升级防滑款": "Upgraded Non-slip", "升级A款": "Upgraded A", "升级款": "Upgraded",
+    "豪华防滑款": "Deluxe Non-slip", "豪华款": "Deluxe",
+    "旗舰防滑款": "Flagship Non-slip", "经典防滑款": "Classic Non-slip", "经典款": "Classic",
+    "基础款": "Basic", "标准款": "Standard", "加厚": "Thickened", "加大": "Large",
+    "加长": "Extended", "加高双杆": "High Double Rod", "加高带挂钩": "High w/ Hooks",
+    "沥水篮带杆": "Drain Basket w/ Rod", "沥水篮": "Drain Basket",
+    "单只": "1Pc", "单个": "1Pc", "一对": "1 Pair", "两只": "2Pcs",
+    "套装": "Set", "礼盒装": "Gift Box", "散装": "Bulk",
+    "方形": "Square", "圆形": "Round", "复古": "Vintage", "时尚": "Fashion",
+    "男士": "Men", "女士": "Women", "男": "Men", "女": "Women", "通用": "Universal",
+    "均码": "One Size", "大号": "L", "中号": "M", "小号": "S", "特大号": "XL",
+    "度": "D",
+}
+
+_TRANS_CACHE: Dict[str, str] = {}
+
+
+def detect_platform(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if "1688.com" in host:
+        return "1688"
+    if "taobao.com" in host:
+        return "taobao"
+    if "tmall.com" in host:
+        return "tmall"
+    if "aliexpress." in host:
+        return "aliexpress"
+    if "pinduoduo.com" in host or "yangkeduo.com" in host:
+        return "pinduoduo"
+    if "amazon." in host:
+        return "amazon"
+    if "temu.com" in host:
+        return "temu"
+    return host or "other"
+
+
+def extract_source_item_id(url: str) -> str:
+    patterns = [
+        r"offer/(\d+)\.html",
+        r"offer/(\d+)",
+        r"[?&]id=(\d+)",
+        r"item/(\d+)",
+        r"goods_id=(\d+)",
+        r"/dp/([A-Z0-9]{8,14})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, url, flags=re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def get_product_initials(zh_title: str, en_title: str = "") -> str:
+    """提取产品代表码（不超过5个大写字母）"""
+    rules = [
+        (("老花", "近视", "镜片", "眼镜"), "LHJ"),
+        (("沥水", "置物", "水槽"), "LSJ"),
+        (("戒指", "指环"), "JZ"),
+        (("项链", "吊坠"), "XL"),
+        (("耳环", "耳钉"), "EH"),
+        (("手链", "手镯"), "SL"),
+        (("手表", "腕表"), "SB"),
+        (("耳机", "蓝牙", "音响"), "EJ"),
+        (("手机壳", "保护壳", "手机套"), "SJK"),
+        (("背包", "双肩包", "斜挎包", "手提包"), "BB"),
+        (("台灯", "小夜灯", "灯"), "DJ"),
+        (("化妆", "美妆", "口红", "粉底"), "MZ"),
+        (("宠物", "猫", "狗"), "CW"),
+        (("收纳",), "SNJ"),
+        (("衣架",), "YJ"),
+        (("鞋架",), "XJ"),
+        (("内衣", "文胸"), "NY"),
+        (("西服", "西装"), "XZ"),
+    ]
+    for kws, code in rules:
+        if any(k in zh_title for k in kws):
+            return code
+
+    # Fallback: derive up to 4 uppercase initials from translated English title
+    stop = {"for", "and", "the", "with", "of", "in", "to", "a", "an", "etc"}
+    words = [w for w in re.findall(r"[A-Za-z]+", en_title or "") if w.lower() not in stop]
+    if words:
+        initials = "".join(w[0].upper() for w in words[:4])
+        if len(initials) >= 2:
+            return initials[:5]
+    return "PROD"
+
+
+def translate_attr_name(name: str) -> str:
+    """变体属性名称翻译（保证 100% 纯英文）"""
+    name_clean = name.replace("批量修改", "").strip()
+    name_map = [
+        ("镜框颜色", "Specification"),
+        ("度数", "Diopter"),
+        ("层数（规格）", "Specification"),
+        ("层数", "Tier"),
+        ("颜色", "Color"),
+        ("色", "Color"),
+        ("手寸", "Size"),
+        ("尺码", "Size"),
+        ("尺寸", "Size"),
+        ("号", "Size"),
+        ("款式", "Style"),
+        ("材质", "Material"),
+        ("数量", "Quantity"),
+        ("套餐", "Package"),
+        ("规格", "Specification"),
+    ]
+    for k, v in name_map:
+        if k in name_clean:
+            return v
+    ascii_only = re.sub(r"[^A-Za-z0-9\s\-]", "", name_clean).strip()
+    return ascii_only if ascii_only else "Specification"
+
+
+def _best_effort_remote_translate(text: str) -> str:
+    if text in _TRANS_CACHE:
+        return _TRANS_CACHE[text]
+    try:
+        from deep_translator import GoogleTranslator
+        res = GoogleTranslator(source="auto", target="en").translate(text)
+        if res and not re.search(r"[\u4e00-\u9fff]", res):
+            _TRANS_CACHE[text] = res.strip()
+            return res.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def translate_option(val: str, fallback_idx: int = 1) -> str:
+    """变体属性项翻译，严格保证 100% 纯英文无中文残留"""
+    val = (val or "").strip()
+    if val in OPTION_TRANSLATIONS:
+        return OPTION_TRANSLATIONS[val]
+
+    m_lh = re.search(r"老花(?:贴片)?\+(\d+)度?", val)
+    if m_lh:
+        deg = int(m_lh.group(1))
+        return f"Reading Patch +{deg/100:.2f}D"
+
+    m_js = re.search(r"近视(?:贴片)?\-(\d+)度?", val)
+    if m_js:
+        deg = int(m_js.group(1))
+        return f"Myopia Patch -{deg/100:.2f}D"
+
+    m_size = re.search(r"^(?:美围|美号)?\s*#?\s*(\d+(?:\.\d+)?)\s*(?:号|码|#)?$", val)
+    if m_size and (any(k in val for k in ("号", "码", "#", "美")) or val.isdigit()):
+        return f"Size {m_size.group(1)}"
+
+    res = val.replace("【", "").replace("】", " - ")
+    for k in sorted(WORD_MAP.keys(), key=len, reverse=True):
+        if k in res:
+            res = res.replace(k, f" {WORD_MAP[k]} ")
+
+    # If Chinese still remains, try best-effort translator before stripping CJK
+    if re.search(r"[\u4e00-\u9fff]", res):
+        remote = _best_effort_remote_translate(val)
+        if remote:
+            res = remote
+
+    res = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", "", res)
+    res = re.sub(r"[，。！？、【】（）]", " ", res)
+    res = re.sub(r"\s+", " ", res).strip(" -_")
+    return res if res else f"Option {fallback_idx}"
+
+
+LOGIN_FATAL_KEYWORDS = (
+    "登录", "未登录", "重新登录", "失效", "已过期", "验证码", "滑块",
+    "风控", "授权失效", "cookie", "login", "captcha",
+)
+
+
+def detect_login_or_fatal_message(messages: List[str]) -> Optional[str]:
+    """Return the first message indicating 1688/platform login or verification interruption."""
+    for raw in messages or []:
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        low = txt.lower()
+        if any(kw in low for kw in LOGIN_FATAL_KEYWORDS):
+            return txt
+    return None
+
+
+async def _check_mabang_alerts(target_frame, page, context=None) -> str:
+    """
+    Inspect .el-message-box and .el-message/.el-notification in target_frame and page (plus popup pages).
+    Clicks '继续采集' if present; raises RuntimeError immediately if login/verification is required.
+    Returns 'CONTINUED' if a continue-collect dialog was handled, else ''.
+    """
+    if context is not None:
+        for open_page in list(getattr(context, "pages", []) or []):
+            p_url = (getattr(open_page, "url", "") or "").lower()
+            if any(k in p_url for k in ("login.1688", "login.taobao", "login.tmall", "sec.1688", "punish")):
+                raise RuntimeError(f"1688 或采集平台弹出登录/验证页面，已停止任务: {p_url}")
+
+    for container in (target_frame, page):
+        box = container.locator(".el-message-box")
+        cnt = await box.count()
+        for idx in range(cnt):
+            cand = box.nth(idx) if hasattr(box, "nth") else box.first
+            if not await cand.is_visible():
+                continue
+            box_text = (await cand.inner_text() or "").strip()
+            cont_btn = cand.locator('button:has-text("继续采集")')
+            if await cont_btn.count() > 0:
+                await cont_btn.first.click()
+                return "CONTINUED"
+            login_msg = detect_login_or_fatal_message([box_text])
+            if login_msg:
+                raise RuntimeError(f"1688 或采集平台需要登录/验证，已停止任务: {login_msg}")
+            if any(err_k in box_text for err_k in ("采集失败", "不支持", "异常", "错误")):
+                raise RuntimeError(f"马帮采集弹窗提示异常，已停止任务: {box_text}")
+
+    for container in (target_frame, page):
+        try:
+            msgs = await container.evaluate(
+                """() => Array.from(document.querySelectorAll('.el-message, .el-notification'))
+                    .filter(el => getComputedStyle(el).display !== 'none')
+                    .map(el => (el.innerText || '').trim()).filter(Boolean)"""
+            )
+        except Exception:
+            msgs = []
+        login_msg = detect_login_or_fatal_message(msgs)
+        if login_msg:
+            raise RuntimeError(f"1688 或采集平台需要登录/验证，已停止任务: {login_msg}")
+    return ""
+
+
+def _select_matched_product(
+    captured_products: Dict[str, Dict[str, Any]],
+    seen_ids_before_submit: set,
+    offer_id: str,
+    target_url: str,
+    allow_existing: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Prefer newly created product items (pid not in seen_ids_before_submit) matching offer_id/target_url.
+    Only fall back to pre-existing items matching offer_id/target_url when allow_existing=True.
+    """
+    for _key, item in list(captured_products.items()):
+        pid = str(item.get("id") or "")
+        g_url = str(item.get("gatherUrl") or "")
+        item_offer = str(item.get("offerId") or "")
+        if pid and pid not in seen_ids_before_submit:
+            if (offer_id and (offer_id in g_url or item_offer == offer_id)) or not offer_id or g_url == target_url:
+                return item
+
+    if not allow_existing:
+        return None
+
+    if offer_id and offer_id in captured_products:
+        return captured_products[offer_id]
+    if target_url in captured_products:
+        return captured_products[target_url]
+    if offer_id:
+        for _key, item in list(captured_products.items()):
+            g_url = str(item.get("gatherUrl") or "")
+            if offer_id in g_url or str(item.get("offerId") or "") == offer_id:
+                return item
+    return None
+
+
+async def _notify(on_progress: Optional[Callable[[str, str], Awaitable[None]]], stage: str, msg: str) -> None:
+    print(f"[Mabang][{stage}] {msg}")
+    if on_progress is not None:
+        try:
+            await on_progress(stage, msg)
+        except Exception:
+            pass
+
+
+async def _launch_browser_context(p, user_data_dir: str, headless: bool):
+    return await launch_persistent_browser(p, user_data_dir, headless)
+
+
+async def execute_mabang_pipeline(
+    target_url: str,
+    quote_usd: float = 9.99,
+    shipping_template: str = "普货 包邮",
+    category: str = "自动判断",
+    headless_mabang: bool = False,
+    headless_ak: bool = True,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+) -> Dict[str, Any]:
+    """全自动采集、翻译、编辑并推送马帮商品，随后同步上架至 AK Dropshipping"""
+    load_local_env()
+    collect_url = (DATA_COLLECT_URL or os.getenv("MABANG_COLLECT_URL", "")).strip()
+    if not collect_url:
+        raise RuntimeError("未配置马帮数据采集地址：请在 .env 中设置 MABANG_COLLECT_URL")
+    session_dir = os.path.abspath(os.getenv("MABANG_SESSION_DIR") or MABANG_SESSION_DIR)
+    os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+    os.makedirs(session_dir, exist_ok=True)
+
+    offer_id = extract_source_item_id(target_url)
+    target_sku = ""
+    target_id = ""
+    target_row_text = ""
+    translated_title = ""
+    main_sku = ""
+    messages = []
+    dev_msgs = []
+
+    async with async_playwright() as p:
+        context = await _launch_browser_context(p, session_dir, headless_mabang)
+        try:
+            # 仅拦截离线会挂起的外部脚本，不再强行覆盖马帮主 JS（由浏览器持久缓存自动匹配最新版本）
+            await context.route(re.compile(r"xiuxiu\.js"), lambda r: r.abort())
+
+            page = context.pages[0] if context.pages else await context.new_page()
+
+            captured_products: Dict[str, Dict[str, Any]] = {}
+            seen_ids_before_submit = set()
+            seen_offers_before_submit = set()
+            after_submit = False
+
+            async def on_resp(resp):
+                if "product/list" in resp.url:
+                    try:
+                        data = await resp.json()
+                        for it in data.get("data", {}).get("list", []):
+                            pid = str(it.get("id") or "")
+                            if not after_submit:
+                                if pid:
+                                    seen_ids_before_submit.add(pid)
+                                if it.get("offerId"):
+                                    seen_offers_before_submit.add(str(it["offerId"]))
+                                if it.get("gatherUrl"):
+                                    g_id = extract_source_item_id(str(it["gatherUrl"]))
+                                    if g_id:
+                                        seen_offers_before_submit.add(g_id)
+                                continue
+                            if it.get("offerId"):
+                                captured_products[str(it["offerId"])] = it
+                            if it.get("sku"):
+                                captured_products[str(it["sku"])] = it
+                            if it.get("gatherUrl"):
+                                captured_products[str(it["gatherUrl"])] = it
+                            if pid:
+                                captured_products[f"id:{pid}"] = it
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+
+            await _notify(on_progress, "MABANG_OPEN", "正在打开马帮数据采集页面...")
+            target_frame = None
+            textarea = None
+            last_nav_err = None
+            for nav_try in range(2):
+                try:
+                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+                    target_frame = None
+                    for _ in range(25):
+                        if "login" in (page.url or "").lower():
+                            raise RuntimeError("马帮 ERP 登录态已失效，请先在 Mac 浏览器中重新登录马帮后重试")
+                        for f in page.frames:
+                            if "datagather" in f.url:
+                                target_frame = f
+                                break
+                        if target_frame:
+                            break
+                        await asyncio.sleep(1)
+
+                    if not target_frame:
+                        raise RuntimeError("无法加载马帮 datagather iframe（请检查马帮登录态）")
+
+                    cand_ta = target_frame.locator(
+                        'textarea[placeholder*="批量采集商品链接"], textarea[placeholder*="请填写在线商品链接"], textarea'
+                    ).first
+                    await cand_ta.wait_for(state="visible", timeout=20000)
+                    textarea = cand_ta
+                    break
+                except Exception as exc:
+                    last_nav_err = exc
+                    if "登录" in str(exc):
+                        raise
+                    if nav_try == 0:
+                        await _notify(on_progress, "MABANG_OPEN", "马帮页面加载超时，正在自动重试一次...")
+                        await asyncio.sleep(2)
+            else:
+                raise last_nav_err  # type: ignore[misc]
+
+            # 等待初始列表加载完再标记 after_submit，确保 seen_ids_before_submit 完整记录旧商品
+            try:
+                await target_frame.locator(".el-table__body-wrapper .el-table__row, .el-table__empty-text").first.wait_for(
+                    state="visible", timeout=8000
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+
+            # ---------------------------------------------------------
+            # 步骤 1: 提交采集链接
+            # ---------------------------------------------------------
+            await _notify(on_progress, "MABANG_COLLECT", f"提交采集链接: {target_url}")
+            await textarea.fill(target_url)
+
+            after_submit = True
+            collect_btn = target_frame.locator('button:has-text("开始采集")').first
+            await collect_btn.click()
+
+            for _ in range(8):
+                alert_res = await _check_mabang_alerts(target_frame, page, context=context)
+                if alert_res == "CONTINUED":
+                    break
+                await asyncio.sleep(1)
+
+            # ---------------------------------------------------------
+            # 步骤 2: 轮询等待采集入库并精确定位商品行
+            # ---------------------------------------------------------
+            await _notify(on_progress, "MABANG_WAIT", "等待商品采集入库并核验列表...")
+            all_rows = target_frame.locator(".el-table__body-wrapper .el-table__row")
+            try:
+                await all_rows.first.wait_for(state="visible", timeout=8000)
+            except Exception:
+                await _check_mabang_alerts(target_frame, page, context=context)
+
+            target_item = None
+            target_row = None
+
+            async def _try_match_row(allow_existing: bool = False):
+                nonlocal target_item, target_row, target_sku, target_id
+                target_item = _select_matched_product(
+                    captured_products,
+                    seen_ids_before_submit,
+                    offer_id,
+                    target_url,
+                    allow_existing=allow_existing,
+                )
+
+                if target_item:
+                    target_sku = str(target_item.get("sku") or "")
+                    target_id = str(target_item.get("id") or "")
+                    if target_sku:
+                        cand = all_rows.filter(has_text=target_sku)
+                        if await cand.count() > 0:
+                            target_row = cand.first
+                            return True
+                    if target_id:
+                        cand = all_rows.filter(has=target_frame.locator(f'input[value="{target_id}"]'))
+                        if await cand.count() > 0:
+                            target_row = cand.first
+                            return True
+
+                if offer_id and (allow_existing or offer_id not in seen_offers_before_submit):
+                    cand = all_rows.filter(has_text=offer_id)
+                    if await cand.count() > 0:
+                        target_row = cand.first
+                        return True
+                return False
+
+            async def _search_mabang_filter(keyword: str):
+                if not keyword:
+                    return
+                search_input = target_frame.locator(
+                    'input[placeholder*="sku、标题、采集链接"], input[placeholder*="关键词"], input[placeholder*="搜索"]'
+                ).first
+                if await search_input.count() > 0:
+                    try:
+                        await search_input.fill(keyword)
+                        await search_input.press("Enter")
+                    except Exception:
+                        pass
+                query_btn = target_frame.locator('button:has-text("查询"), button:has-text("搜索")').first
+                if await query_btn.count() > 0:
+                    try:
+                        await query_btn.click()
+                    except Exception:
+                        pass
+
+            for attempt in range(12):
+                await _check_mabang_alerts(target_frame, page, context=context)
+                if await _try_match_row(allow_existing=(attempt >= 6)):
+                    break
+
+                await asyncio.sleep(3)
+                if attempt in (1, 3, 6, 9):
+                    refresh_btn = target_frame.locator('button:has-text("查询"), button:has-text("刷新")').first
+                    if await refresh_btn.count() > 0:
+                        try:
+                            await refresh_btn.click()
+                        except Exception:
+                            pass
+                if attempt in (4, 8):
+                    await _search_mabang_filter(target_sku or offer_id or target_url)
+
+            if not target_row:
+                # Final explicit filter search by offer_id / SKU before timing out
+                await _search_mabang_filter(target_sku or offer_id or target_url)
+                await asyncio.sleep(2.5)
+                await _check_mabang_alerts(target_frame, page, context=context)
+                await _try_match_row(allow_existing=True)
+
+            if not target_row:
+                body_rows = all_rows
+                if not offer_id and target_item is not None and await body_rows.count() > 0:
+                    target_row = body_rows.first
+                else:
+                    raise RuntimeError(f"采集入库超时：未在马帮采集列表中定位到目标商品 (offer_id={offer_id or target_url})")
+
+            target_row_text = await target_row.inner_text()
+
+            # ---------------------------------------------------------
+            # 步骤 3: 点击编辑进入详情
+            # ---------------------------------------------------------
+            await _notify(on_progress, "MABANG_EDIT", "进入商品详情编辑与英文标题翻译...")
+            edit_btn = target_row.locator('button:has-text("编辑"), a:has-text("编辑")').first
+            async with context.expect_page(timeout=15000) as new_page_info:
+                await edit_btn.click()
+            edit_page = await new_page_info.value
+            await edit_page.wait_for_load_state("domcontentloaded")
+
+            detail_frame = None
+            for _ in range(25):
+                for f in edit_page.frames:
+                    if "productDetail" in f.url:
+                        detail_frame = f
+                        break
+                if detail_frame:
+                    break
+                await asyncio.sleep(1)
+
+            if not detail_frame:
+                raise RuntimeError("无法打开商品详情 productDetail iframe")
+
+            await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=25000)
+            await asyncio.sleep(2)
+
+            # ---------------------------------------------------------
+            # 步骤 4: 标题翻译 (英语)
+            # ---------------------------------------------------------
+            en_tab = detail_frame.locator('.el-tabs__item:has-text("英语")').first
+            await en_tab.click()
+            await asyncio.sleep(1)
+
+            trans_btn = detail_frame.locator('button:has-text("标题翻译")').first
+            await trans_btn.click()
+            await asyncio.sleep(4)
+
+            title_input = detail_frame.locator('.el-form-item:has(label:has-text("产品标题")) input').first
+            await title_input.click()
+            await title_input.press("End")
+            await title_input.press("Space")
+            await title_input.press("Backspace")
+            await title_input.press("Tab")
+            translated_title = (await title_input.input_value()).strip()
+
+            # ---------------------------------------------------------
+            # 步骤 5: 主SKU编号设置
+            # ---------------------------------------------------------
+            prefix = get_product_initials(target_row_text, translated_title)
+            main_sku = f"{prefix}{random.randint(100000, 999999)}"
+            sku_input = detail_frame.locator('.el-form-item:has(label:has-text("主SKU编号")) input').first
+            await sku_input.click()
+            await sku_input.fill("")
+            await sku_input.fill(main_sku)
+            await sku_input.press("Tab")
+            await _notify(on_progress, "MABANG_VARIANTS", f"主SKU已设为 {main_sku}，正在清洗多属性为纯英文...")
+
+            # ---------------------------------------------------------
+            # 步骤 6: 多属性变体批量翻译
+            # ---------------------------------------------------------
+            multi_nav = detail_frame.locator('text="多属性信息"').first
+            variant_col_indices = []
+            try:
+                await multi_nav.wait_for(state="visible", timeout=5000)
+                await multi_nav.click()
+                await asyncio.sleep(2)
+                variant_col_indices = await detail_frame.evaluate(
+                    """() => {
+                        const ths = Array.from(document.querySelectorAll('.el-table__header th'));
+                        let picIdx = -1;
+                        let skuIdx = -1;
+                        ths.forEach((th, idx) => {
+                            const txt = th.innerText.trim();
+                            if (txt.includes('属性图')) picIdx = idx;
+                            if (txt.includes('sku编号')) skuIdx = idx;
+                        });
+                        const indices = [];
+                        if (picIdx !== -1 && skuIdx !== -1) {
+                            for (let i = picIdx + 1; i < skuIdx; i++) indices.push(i);
+                        }
+                        return indices;
+                    }"""
+                )
+            except Exception:
+                pass
+
+            variant_ths = detail_frame.locator(".el-table__header th")
+            for col_idx in variant_col_indices:
+                th = variant_ths.nth(col_idx)
+                th_text = (await th.inner_text()).strip()
+                raw_attr_name = th_text.replace("批量修改", "").strip()
+                translated_attr_name = translate_attr_name(raw_attr_name)
+
+                batch_link = th.locator('a:has-text("批量修改")').first
+                if await batch_link.count() == 0:
+                    continue
+                await batch_link.click()
+                await asyncio.sleep(2)
+
+                dialog = detail_frame.locator(".el-dialog").filter(has_text="批量修改属性名称")
+                await dialog.wait_for(state="visible", timeout=6000)
+
+                attr_name_input = dialog.locator('input[placeholder*="属性名称"]').last
+                await attr_name_input.fill(translated_attr_name)
+
+                option_inputs = dialog.locator('input[placeholder="请输入新的属性项名称"]')
+                num_opts = await option_inputs.count()
+                used_vals: Dict[str, int] = {}
+                for opt_idx in range(num_opts):
+                    inp = option_inputs.nth(opt_idx)
+                    cur_val = await inp.input_value()
+                    trans_val = translate_option(cur_val, fallback_idx=opt_idx + 1)
+                    # Guarantee uniqueness across options in the same column
+                    if trans_val in used_vals:
+                        used_vals[trans_val] += 1
+                        trans_val = f"{trans_val} #{used_vals[trans_val]}"
+                    else:
+                        used_vals[trans_val] = 1
+                    await inp.fill(trans_val)
+
+                confirm_btn = dialog.locator('button:has-text("确 定"), button:has-text("确定")').last
+                await confirm_btn.click()
+                await asyncio.sleep(3)
+
+            # ---------------------------------------------------------
+            # 步骤 7: 三项一键生成
+            # ---------------------------------------------------------
+            async def click_and_confirm(th_label: str):
+                th_loc = detail_frame.locator(f'.el-table__header th:has-text("{th_label}")')
+                btn = th_loc.locator('a:has-text("一键生成")').first
+                if await btn.count() == 0:
+                    return
+                await btn.click()
+                await asyncio.sleep(2)
+                for container in (detail_frame, edit_page):
+                    confirm_box = container.locator('.el-message-box, .el-dialog:not([style*="display: none"])')
+                    if await confirm_box.count() > 0:
+                        ok_btn = confirm_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
+                        if await ok_btn.count() > 0 and await ok_btn.first.is_visible():
+                            await ok_btn.first.click()
+                            await asyncio.sleep(2)
+                            break
+
+            await click_and_confirm("sku编号")
+            await click_and_confirm("中文标题")
+            await click_and_confirm("英文标题")
+            await asyncio.sleep(2)
+
+            # ---------------------------------------------------------
+            # 步骤 8: 保存产品与确认弹窗
+            # ---------------------------------------------------------
+            await _notify(on_progress, "MABANG_SAVE", "正在保存产品并准备推送到马帮产品库...")
+            save_btn = detail_frame.locator('button:has-text("保存产品")').first
+            await save_btn.scroll_into_view_if_needed()
+            await save_btn.click()
+            await asyncio.sleep(2)
+
+            for _ in range(5):
+                confirmed = False
+                for container in (detail_frame, edit_page):
+                    confirm_box = container.locator(".el-message-box")
+                    if await confirm_box.count() > 0 and await confirm_box.first.is_visible():
+                        ok_b = confirm_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
+                        if await ok_b.count() > 0:
+                            await ok_b.first.click()
+                            await asyncio.sleep(2)
+                            confirmed = True
+                            break
+                if confirmed:
+                    break
+                await asyncio.sleep(1)
+
+            messages = await detail_frame.evaluate(
+                """() => Array.from(document.querySelectorAll('.el-message, .el-notification, .el-message-box__message'))
+                    .map(m => m.innerText.trim()).filter(Boolean)"""
+            )
+            await edit_page.screenshot(path=os.path.join(SCREENSHOTS_DIR, "pipeline_final_success.png"))
+
+            # ---------------------------------------------------------
+            # 步骤 9: 关闭编辑页并返回点击【开发完成】
+            # ---------------------------------------------------------
+            await edit_page.close()
+            await asyncio.sleep(2)
+
+            target_dev_row = all_rows.filter(has_text=main_sku).first
+            if await target_dev_row.count() == 0 and target_sku:
+                target_dev_row = all_rows.filter(has_text=target_sku).first
+            if await target_dev_row.count() == 0 and offer_id:
+                target_dev_row = all_rows.filter(has_text=offer_id).first
+            await target_dev_row.wait_for(state="visible", timeout=15000)
+
+            dev_btn = target_dev_row.locator('button:has-text("开发完成")').first
+            await dev_btn.click()
+            await asyncio.sleep(1)
+
+            dev_box = target_frame.locator('.el-message-box__wrapper:not([style*="display: none"]), .el-message-box')
+            if await dev_box.count() > 0:
+                ok_b = dev_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
+                if await ok_b.count() > 0:
+                    await ok_b.first.click()
+                    await asyncio.sleep(3)
+
+            dev_msgs = await target_frame.evaluate(
+                """() => Array.from(document.querySelectorAll('.el-message, .el-notification'))
+                    .map(m => m.innerText.trim()).filter(Boolean)"""
+            )
+        finally:
+            try:
+                await context.close()
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------
+    # 步骤 10: 流转至 AK Dropshipping 执行同步、填报价与上架
+    # ---------------------------------------------------------
+    raw_cat = (category or "").strip()
+    if not raw_cat or raw_cat.lower() in ("自动判断", "自动", "auto"):
+        resolved_category = infer_ak_category(target_row_text, translated_title)
+    else:
+        resolved_category = raw_cat
+
+    price_str = f"{float(quote_usd):.2f}"
+    await _notify(on_progress, "AK_START", f"马帮开发完成 ({main_sku})，进入 AK 自动同步与报价 ${price_str} 上架 (分类: {resolved_category})...")
+    ak_res = await execute_ak_pipeline(
+        mabang_product_title=translated_title,
+        custom_price=price_str,
+        main_sku=main_sku,
+        shipping_template=shipping_template,
+        category=resolved_category,
+        headless=headless_ak,
+        on_progress=on_progress,
+    )
+
+    return {
+        "main_sku": main_sku,
+        "translated_title": translated_title,
+        "resolved_category": resolved_category,
+        "raw_info": target_row_text[:120].strip(),
+        "mabang_messages": messages + dev_msgs,
+        "ak_result": ak_res,
+        "status": "SUCCESS",
+    }
+
+
+if __name__ == "__main__":
+    url = "https://detail.1688.com/offer/677369913977.html?sourceId=V1-6ca3ca0b9a96a4312dd10c458eebe07c-S04&spm=a26352.b28411319/2508.0.0"
+    res = asyncio.run(execute_mabang_pipeline(url, quote_usd=28.25))
+    print("\n[+] 最终执行结果:", res)

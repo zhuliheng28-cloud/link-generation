@@ -1,0 +1,16 @@
+[project]
+name = "link-generation"
+version = "1.0.0"
+description = "Mac central LAN hub + Windows zero-install client for cross-border 1688 collection, macro-parity Excel quote calculation, Mabang ERP editing, and AK Dropshipping link generation."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "aiohttp>=3.9,<4.0",
+    "openpyxl>=3.1,<4.0",
+    "defusedxml>=0.7.1,<1.0",
+    "playwright>=1.44,<2.0",
+]
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
