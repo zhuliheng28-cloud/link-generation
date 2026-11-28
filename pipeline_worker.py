@@ -338,6 +338,23 @@ async def _launch_browser_context(p, user_data_dir: str, headless: bool):
     return await launch_persistent_browser(p, user_data_dir, headless)
 
 
+def format_user_error(exc: Exception) -> str:
+    """Convert verbose Playwright stack/call-log exceptions into concise actionable Chinese messages."""
+    raw = str(exc or "").strip()
+    if not raw:
+        return "执行过程中发生未知异常，请点击重试"
+    # Keep explicit Chinese domain messages intact (strip noisy Call log tail if appended)
+    first_line = raw.split("Call log:")[0].strip().splitlines()[0].strip()
+    low = raw.lower()
+    if any(k in low for k in ("err_timed_out", "err_connection_reset", "err_connection_refused", "err_name_not_resolved", "errno 60")):
+        return f"网络连接异常（请检查 Mac 网络或代理后重试）：{first_line[:160]}"
+    if "target page, context or browser has been closed" in low:
+        return "浏览器窗口意外关闭，请重新点击重试"
+    if "timeout" in low and not re.search(r"[\u4e00-\u9fff]", first_line):
+        return f"页面加载或元素等待超时（请检查马帮/AK 登录状态与网络）：{first_line[:160]}"
+    return first_line[:300]
+
+
 async def execute_mabang_pipeline(
     target_url: str,
     quote_usd: float = 9.99,
@@ -346,6 +363,7 @@ async def execute_mabang_pipeline(
     headless_mabang: bool = False,
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+    task_id: str = "",
 ) -> Dict[str, Any]:
     """全自动采集、翻译、编辑并推送马帮商品，随后同步上架至 AK Dropshipping"""
     load_local_env()
@@ -771,6 +789,15 @@ async def execute_mabang_pipeline(
                 """() => Array.from(document.querySelectorAll('.el-message, .el-notification'))
                     .map(m => m.innerText.trim()).filter(Boolean)"""
             )
+        except Exception:
+            if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+                try:
+                    err_shot = os.path.join(SCREENSHOTS_DIR, f"error_{task_id}.png")
+                    if context.pages:
+                        await context.pages[-1].screenshot(path=err_shot, timeout=5000)
+                except Exception:
+                    pass
+            raise
         finally:
             try:
                 await context.close()
@@ -796,6 +823,7 @@ async def execute_mabang_pipeline(
         category=resolved_category,
         headless=headless_ak,
         on_progress=on_progress,
+        task_id=task_id,
     )
 
     return {

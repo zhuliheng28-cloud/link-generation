@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -22,8 +23,9 @@ from urllib.parse import quote, urlparse
 
 from aiohttp import web
 
+from ak_publisher import AK_CATEGORY_PRESETS, AK_SHIPPING_TEMPLATES, SCREENSHOTS_DIR
 from config import load_local_env
-from pipeline_worker import detect_platform, execute_mabang_pipeline
+from pipeline_worker import detect_platform, execute_mabang_pipeline, format_user_error
 
 load_local_env()
 from quote_engine import (
@@ -343,15 +345,25 @@ def create_app(
                     if updated:
                         await broadcast_event("progress", updated)
 
-                result = await pipeline_runner(
-                    target_url=task["url"],
-                    quote_usd=float(task["quote_usd"]),
-                    shipping_template=task.get("shipping_template") or "普货 包邮",
-                    category=task.get("category") or "自动判断",
-                    headless_mabang=app[KEY_HEADLESS_MABANG],
-                    headless_ak=app[KEY_HEADLESS_AK],
-                    on_progress=on_progress,
-                )
+                runner_kwargs: Dict[str, Any] = {
+                    "target_url": task["url"],
+                    "quote_usd": float(task["quote_usd"]),
+                    "shipping_template": task.get("shipping_template") or "普货 包邮",
+                    "category": task.get("category") or "自动判断",
+                    "headless_mabang": app[KEY_HEADLESS_MABANG],
+                    "headless_ak": app[KEY_HEADLESS_AK],
+                    "on_progress": on_progress,
+                }
+                try:
+                    sig = inspect.signature(pipeline_runner)
+                    if "task_id" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        runner_kwargs["task_id"] = task_id
+                except Exception:
+                    pass
+
+                result = await pipeline_runner(**runner_kwargs)
 
                 # Save filled quote workbook (.xlsx)
                 prelim_task = dict(task)
@@ -374,7 +386,7 @@ def create_app(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                err_msg = str(exc)[:500]
+                err_msg = format_user_error(exc)
                 print(f"[Mac-Terminal] [ERR] 任务 [{task_id}] 异常: {err_msg}")
                 failed_task = task_store.update_task(
                     task_id,
@@ -435,19 +447,30 @@ def create_app(
         return web.Response(text=html, content_type="text/html", charset="utf-8")
 
     async def handle_info(request: web.Request) -> web.Response:
+        load_local_env()
         ips = detect_lan_ips()
-        lan_urls = [f"http://{ip}:{app[KEY_PORT]}" for ip in ips]
+        effective_port = app[KEY_PORT]
+        if not effective_port and request.host and ":" in request.host:
+            try:
+                effective_port = int(request.host.rsplit(":", 1)[1])
+            except ValueError:
+                effective_port = 8888
+        lan_urls = [f"http://{ip}:{effective_port or 8888}" for ip in ips]
         table = load_rate_table()
         return json_utf8({
             "service": "mac-central-collection-hub",
             "hostname": socket.gethostname(),
             "lan_ips": ips,
             "lan_urls": lan_urls,
-            "port": app[KEY_PORT],
+            "port": effective_port or 8888,
             "template_name": os.path.basename(DEFAULT_TEMPLATE_PATH),
             "countries": table["countries"],
             "sse_clients": len(app[KEY_SSE_SUBS]),
             "request_host": request.host,
+            "mabang_configured": bool(os.getenv("MABANG_COLLECT_URL", "").strip()),
+            "ak_configured": bool(os.getenv("AK_USERNAME", "").strip() and os.getenv("AK_PASSWORD", "").strip()),
+            "shipping_templates": AK_SHIPPING_TEMPLATES,
+            "category_presets": AK_CATEGORY_PRESETS,
         })
 
     async def handle_quote_config(_request: web.Request) -> web.Response:
@@ -665,6 +688,37 @@ def create_app(
             await broadcast_event("progress", updated)
         return json_utf8({"code": 200, "task": updated})
 
+    async def handle_delete_task(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        if task["status"] == "PROCESSING":
+            return json_utf8({"error": "任务正在执行中，无法删除"}, status=409)
+        deleted = task_store.delete_task(task_id)
+        for base_d, fname in ((quotes_out_dir, f"{task_id}.xlsx"), (SCREENSHOTS_DIR, f"error_{task_id}.png")):
+            try:
+                p = safe_path_inside(base_d, os.path.join(base_d, fname))
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        if deleted:
+            await broadcast_event("deleted", deleted)
+        return json_utf8({"code": 200, "deleted": task_id})
+
+    async def handle_error_screenshot(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        shot_path = safe_path_inside(SCREENSHOTS_DIR, os.path.join(SCREENSHOTS_DIR, f"error_{task_id}.png"))
+        if not os.path.exists(shot_path):
+            return json_utf8({"error": "暂无故障截图"}, status=404)
+        with open(shot_path, "rb") as f:
+            return web.Response(body=f.read(), content_type="image/png")
+
     async def handle_sync_completed(request: web.Request) -> web.Response:
         try:
             since_seq = int(request.query.get("since_seq", "0"))
@@ -810,8 +864,10 @@ def create_app(
     app.router.add_post("/api/tasks/batch", handle_create_batch)
     app.router.add_get("/api/tasks", handle_list_tasks)
     app.router.add_get("/api/tasks/{task_id}", handle_get_task)
+    app.router.add_delete("/api/tasks/{task_id}", handle_delete_task)
     app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
     app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
+    app.router.add_get("/api/tasks/{task_id}/error-screenshot", handle_error_screenshot)
     app.router.add_get("/api/sync/completed", handle_sync_completed)
     app.router.add_get("/api/events", handle_events)
     app.router.add_get("/api/export/results.csv", handle_export_csv)

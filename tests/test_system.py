@@ -402,34 +402,52 @@ class PipelineHelpersTests(unittest.TestCase):
             def locator(self, _sel):
                 return FakeLocator([FakeOpt("普货 包邮"), FakeOpt("特货 包邮")])
 
+        class FakeRealAkPage:
+            def locator(self, _sel):
+                return FakeLocator([FakeOpt("普货 包邮"), FakeOpt("菜鸟特货包邮"), FakeOpt("带电包邮模板")])
+
         async def _check():
             chosen = await ak_publisher._pick_shipping_option(FakePage(), "特货包邮")
             self.assertEqual(await chosen.inner_text(), "特货 包邮")
             chosen2 = await ak_publisher._pick_shipping_option(FakePage(), "普货包邮")
             self.assertEqual(await chosen2.inner_text(), "普货 包邮")
+            # On real AK dropdown where only 菜鸟特货包邮 / 带电包邮模板 exist, aliases must resolve cleanly
+            chosen_real_sp = await ak_publisher._pick_shipping_option(FakeRealAkPage(), "特货 包邮")
+            self.assertEqual(await chosen_real_sp.inner_text(), "菜鸟特货包邮")
+            chosen_real_bat = await ak_publisher._pick_shipping_option(FakeRealAkPage(), "带电包邮")
+            self.assertEqual(await chosen_real_bat.inner_text(), "带电包邮模板")
 
         asyncio.run(_check())
+
+        # Verify human-readable error formatting strips noisy Playwright call logs
+        raw_pw_err = RuntimeError("Locator.wait_for: Timeout 20000ms exceeded.\nCall log:\n  - waiting for locator('#foo')")
+        fmt_pw = pipeline_worker.format_user_error(raw_pw_err)
+        self.assertIn("超时", fmt_pw)
+        self.assertNotIn("Call log", fmt_pw)
+        zh_err = RuntimeError("1688 需要登录验证，已停止任务")
+        self.assertEqual(pipeline_worker.format_user_error(zh_err), "1688 需要登录验证，已停止任务")
 
     def test_category_inference_and_ak_online_link_excludes_source_url(self):
         import ak_publisher
 
-        # Verify category inference (both ak_publisher and pipeline_worker)
-        self.assertEqual(pipeline_worker.infer_ak_category("液态硅胶老花镜片贴片", ""), "Reading Glasses")
+        # Verify verified real AK leaf category inference (both ak_publisher and pipeline_worker)
+        self.assertEqual(pipeline_worker.infer_ak_category("液态硅胶老花镜片贴片", ""), "阅读镜(Reading Glasses)")
         self.assertEqual(
             ak_publisher.infer_ak_category(
                 "",
                 "Liquid Silicone Reading Glasses Patches, Myopia Lens Stickers, VR Lens Stickers, Diving Mask Lenses, And Plain Sunglasses Lenses, Etc.",
             ),
-            "Reading Glasses",
+            "阅读镜(Reading Glasses)",
         )
-        self.assertEqual(ak_publisher.infer_ak_category("", "Polarized UV400 Sunglasses"), "Sunglasses")
-        self.assertEqual(ak_publisher.infer_ak_category("纯棉男士T恤", ""), "Clothing")
-        self.assertEqual(ak_publisher.infer_ak_category("", "LED Ring Light"), "Lighting")
-        self.assertEqual(ak_publisher.infer_ak_category("男士钛钢宝石戒指", "Men Gemstone Ring"), "Rings")
-        self.assertEqual(ak_publisher.infer_ak_category("925纯银耳环", "Silver Hoop Earrings"), "Earrings")
-        self.assertEqual(ak_publisher.infer_ak_category("304不锈钢水槽沥水篮", "Stainless Drain Basket"), "Kitchen Storage")
-        self.assertEqual(ak_publisher.infer_ak_category("", "Shockproof iPhone Case"), "Phone Cases")
-        self.assertEqual(ak_publisher.infer_ak_category("未知小百货", "Generic Item"), "Home & Garden")
+        self.assertEqual(ak_publisher.infer_ak_category("", "Polarized UV400 Sunglasses"), "太阳镜(Sunglasses)")
+        self.assertEqual(ak_publisher.infer_ak_category("纯棉男士T恤", ""), "T恤(T-Shirts)")
+        self.assertEqual(ak_publisher.infer_ak_category("", "LED Ring Light"), "桌面装饰灯(Table Lamps)")
+        self.assertEqual(ak_publisher.infer_ak_category("男士钛钢宝石戒指", "Men Gemstone Ring"), "戒指(Rings)")
+        self.assertEqual(ak_publisher.infer_ak_category("925纯银耳环", "Silver Hoop Earrings"), "耳饰(Earrings)")
+        self.assertEqual(ak_publisher.infer_ak_category("304不锈钢水槽沥水篮", "Stainless Drain Basket"), "厨房收纳用品(Kitchen Storage & Organization)")
+        self.assertEqual(ak_publisher.infer_ak_category("", "Shockproof iPhone Case"), "手机包/手机壳(Mobile Phone Cases & Covers)")
+        self.assertEqual(ak_publisher.infer_ak_category("双肩背包", "Travel Backpack"), "双肩背包(Backpacks)")
+        self.assertEqual(ak_publisher.infer_ak_category("未知小百货", "Generic Item"), "收纳篮(Storage Baskets)")
 
         # Verify _select_online_title_link excludes "原商品地址" and picks the AK product link
         class FakeLink:
@@ -471,12 +489,21 @@ class PipelineHelpersTests(unittest.TestCase):
             async def fill(self, val):
                 self._state["query"] = val
 
+        class FakeOptItem:
+            def __init__(self, state, text):
+                self._state = state
+                self._text = text
+            async def inner_text(self):
+                return self._text
+            async def click(self):
+                self._state["clicked"] = self._text
+
         class FakeOptLocator:
-            def __init__(self, state, filter_txt=None, is_first=False):
+            def __init__(self, state, filter_txt=None, is_first=False, available=None):
                 self._state = state
                 self._filter_txt = filter_txt
                 self._is_first = is_first
-                self._available = ["Kitchen & Dining", "Home Appliances"]
+                self._available = available or ["Kitchen & Dining", "Home Appliances"]
             def _matches(self):
                 q = (self._state.get("query") or "").strip().lower()
                 if not q:
@@ -489,21 +516,25 @@ class PipelineHelpersTests(unittest.TestCase):
                 if not self._matches():
                     raise TimeoutError("no match")
             def filter(self, has_text=None):
-                return FakeOptLocator(self._state, filter_txt=has_text)
+                return FakeOptLocator(self._state, filter_txt=has_text, available=self._available)
             async def count(self):
                 return len(self._matches())
+            def nth(self, idx):
+                m = self._matches()
+                return FakeOptItem(self._state, m[idx])
             @property
             def first(self):
-                return FakeOptLocator(self._state, filter_txt=self._filter_txt, is_first=True)
+                return FakeOptLocator(self._state, filter_txt=self._filter_txt, is_first=True, available=self._available)
             async def click(self):
                 m = self._matches()
                 self._state["clicked"] = m[0] if m else None
 
         class FakeCatPage:
-            def __init__(self):
+            def __init__(self, available=None):
                 self.state = {"query": "", "clicked": None}
+                self._available = available
             def locator(self, _sel):
-                return FakeOptLocator(self.state)
+                return FakeOptLocator(self.state, available=self._available)
 
         async def _run_checks():
             row = FakeOnlineRow([
@@ -523,6 +554,14 @@ class PipelineHelpersTests(unittest.TestCase):
             chosen_term = await ak_publisher._select_category_option(cat_page, FakeCatInput(cat_page.state), "Kitchen Storage")
             self.assertEqual(chosen_term, "Kitchen")
             self.assertEqual(cat_page.state["clicked"], "Kitchen & Dining")
+
+            # Verify false-positive avoidance: querying "Rings" picks 戒指(Rings), NEVER 钥匙环(Key Rings)
+            ring_page = FakeCatPage(available=[
+                "Automobiles / 汽车内饰用品 / 钥匙环(Key Rings)",
+                "Jewelry & Accessories / 流行饰品 / 戒指(Rings)",
+            ])
+            await ak_publisher._select_category_option(ring_page, FakeCatInput(ring_page.state), "Rings")
+            self.assertEqual(ring_page.state["clicked"], "Jewelry & Accessories / 流行饰品 / 戒指(Rings)")
 
             # Verify detect_login_or_fatal_message stops on 1688 login/captcha alerts and ignores success messages
             self.assertIsNone(pipeline_worker.detect_login_or_fatal_message(["采集任务已提交", "保存成功"]))
@@ -975,7 +1014,16 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 28.2508, places=3)
         wb_prev.close()
 
-        # 10. Failure & Retry flow
+        # 10. Failure & Retry flow + DELETE task + /api/info readiness metadata
+        r_info = await self.client.get("/api/info")
+        self.assertEqual(r_info.status, 200)
+        info_json = await r_info.json()
+        self.assertIn("mabang_configured", info_json)
+        self.assertIn("shipping_templates", info_json)
+        self.assertIn("菜鸟特货包邮", info_json["shipping_templates"])
+        self.assertIn("category_presets", info_json)
+        self.assertIn("戒指(Rings)", info_json["category_presets"])
+
         r_f = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/fail-once.html", "quote_usd": 15})
         fail_tid = (await r_f.json())["task"]["task_id"]
         for _ in range(40):
@@ -992,6 +1040,15 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
                 break
             await asyncio.sleep(0.05)
         self.assertEqual(t_cur["status"], "SUCCESS")
+
+        # Delete completed task & confirm 404 afterwards
+        r_del = await self.client.delete(f"/api/tasks/{fail_tid}")
+        self.assertEqual(r_del.status, 200)
+        r_gone = await self.client.get(f"/api/tasks/{fail_tid}")
+        self.assertEqual(r_gone.status, 404)
+        # Missing screenshot returns 404 cleanly
+        r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
+        self.assertEqual(r_shot.status, 404)
 
 
 class PlaywrightWebUITests(unittest.TestCase):
@@ -1068,7 +1125,23 @@ class PlaywrightWebUITests(unittest.TestCase):
                     self.assertNotEqual(updated_price, "$28.25")
                     self.assertTrue(updated_price.startswith("$"))
 
-                    # Submit task with XSS payload in note to verify safe textContent rendering
+                    # Verify above-the-fold ergonomics: submit button visible without scrolling at 1366x860 & advanced options collapsed
+                    submit_box = await page.locator("#btn-submit-manual").bounding_box()
+                    self.assertIsNotNone(submit_box)
+                    self.assertLessEqual(submit_box["y"] + submit_box["height"], 860)
+                    self.assertFalse(await page.locator("#advanced-options").evaluate("el => el.open"))
+
+                    # Verify native popover tools menu opens within viewport
+                    await page.locator("#btn-tools-menu").click()
+                    await page.locator("#tools-popover:popover-open").wait_for(state="visible", timeout=2000)
+                    pop_box = await page.locator("#tools-popover").bounding_box()
+                    self.assertIsNotNone(pop_box)
+                    self.assertGreater(pop_box["x"], 800)
+                    self.assertLess(pop_box["y"], 200)
+                    await page.keyboard.press("Escape")
+
+                    # Submit task with XSS payload in note (inside collapsible <details id="advanced-options">)
+                    await page.locator("#advanced-options > summary").click()
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/677369913977.html")
                     await page.locator("#task-note").fill('<img src="x" onerror="window.__xss=1">')
                     await page.locator("#btn-submit-manual").click()
@@ -1076,6 +1149,13 @@ class PlaywrightWebUITests(unittest.TestCase):
                     # Wait for SSE live sync to render AK link without page reload
                     ak_link = page.locator('a[href="https://web.akdropshipping.com/akProducts/889900"]').first
                     await ak_link.wait_for(state="visible", timeout=8000)
+
+                    # Verify zero horizontal clipping on task table at 1366x860
+                    table_overflow = await page.evaluate("""() => {
+                        const c = document.getElementById('tasks-table-container');
+                        return {scrollWidth: c.scrollWidth, clientWidth: c.clientWidth};
+                    }""")
+                    self.assertLessEqual(table_overflow["scrollWidth"], table_overflow["clientWidth"] + 2)
 
                     # Verify popover toast appears in bottom-right (NOT stranded at 0,0) and stacks without overlap
                     await page.locator("#tasks-tbody button:has-text('复制 AK 链接')").first.click()
@@ -1118,12 +1198,21 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await asyncio.sleep(0.2)
                     self.assertEqual(await page.locator("#detail-dialog[open]").count(), 0)
 
+                    # Verify inline two-click task deletion (no window.confirm)
+                    before_del_cnt = await page.locator("#tasks-tbody tr").count()
+                    del_btn = page.locator('#tasks-tbody button:has-text("删除")').first
+                    await del_btn.click()
+                    await page.locator('#tasks-tbody button:has-text("确认删除")').first.click()
+                    await asyncio.sleep(0.4)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), before_del_cnt - 1)
+
                     # Switch to Tab 2: Upload 《新报价表20230504(3).xlsm》 with fallback URL & custom category, preview & batch submit
                     await page.locator("#tab-upload").click()
                     await page.locator("#upload-file-input").set_input_files(quote_engine.DEFAULT_TEMPLATE_PATH)
                     await page.locator("#upload-fallback-url").fill("https://detail.1688.com/offer/897028855732.html")
-                    await page.locator("#upload-category").fill("Kitchen Storage")
-                    await page.locator("#upload-shipping-template").fill("特货 包邮")
+                    await page.locator("#upload-advanced-options > summary").click()
+                    await page.locator("#upload-category").fill("厨房收纳用品(Kitchen Storage & Organization)")
+                    await page.locator("#upload-shipping-template").fill("菜鸟特货包邮")
                     await page.locator("#btn-parse-file").click()
                     await page.locator("#upload-preview-area:not([hidden])").wait_for(state="visible", timeout=5000)
                     # Choosing a different file must reset stale parsed preview & disable batch submit
@@ -1140,11 +1229,16 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.locator("#upload-preview-area:not([hidden])").wait_for(state="visible", timeout=5000)
                     await page.locator("#btn-submit-batch").click()
                     await asyncio.sleep(0.5)
-                    self.assertGreaterEqual(await page.locator("#tasks-tbody tr").count(), 3)
-                    # Verify via fetch in page context that default 自动判断 and Kitchen Storage override both propagated
+                    self.assertGreaterEqual(await page.locator("#tasks-tbody tr").count(), 2)
                     cats = await page.evaluate("async () => (await (await fetch('/api/tasks')).json()).map(t => t.category)")
                     self.assertIn("自动判断", cats)
-                    self.assertIn("Kitchen Storage", cats)
+                    self.assertIn("厨房收纳用品(Kitchen Storage & Organization)", cats)
+
+                    # Verify mobile viewport 360x740 has zero page-level horizontal overflow
+                    await page.set_viewport_size({"width": 360, "height": 740})
+                    await asyncio.sleep(0.2)
+                    mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
+                    self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
 
                     await browser.close()
                 await runner.cleanup()

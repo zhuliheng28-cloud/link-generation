@@ -445,18 +445,30 @@ $card.Controls.Add($lblPreview)
 
 # Category, Shipping, Preference
 $lCat = New-Object System.Windows.Forms.Label; $lCat.Text = "AK 分类:"; $lCat.Location = New-Object System.Drawing.Point(14, 178); $lCat.AutoSize = $true; $card.Controls.Add($lCat)
-$tCat = New-Object System.Windows.Forms.TextBox; $tCat.Text = "自动判断"; $tCat.Location = New-Object System.Drawing.Point(95, 175); $tCat.Size = New-Object System.Drawing.Size(180, 24); $card.Controls.Add($tCat)
+$tCat = New-Object System.Windows.Forms.ComboBox
+$tCat.DropDownStyle = "DropDown"
+[void]$tCat.Items.AddRange(@("自动判断", "阅读镜(Reading Glasses)", "太阳镜(Sunglasses)", "戒指(Rings)", "厨房收纳用品(Kitchen Storage & Organization)", "收纳篮(Storage Baskets)", "手机包/手机壳(Mobile Phone Cases & Covers)", "项链(Necklace)", "耳饰(Earrings)", "桌面装饰灯(Table Lamps)"))
+$tCat.Text = "自动判断"
+$tCat.Location = New-Object System.Drawing.Point(95, 175)
+$tCat.Size = New-Object System.Drawing.Size(210, 24)
+$card.Controls.Add($tCat)
 
-$lShip = New-Object System.Windows.Forms.Label; $lShip.Text = "运费模板:"; $lShip.Location = New-Object System.Drawing.Point(295, 178); $lShip.AutoSize = $true; $card.Controls.Add($lShip)
-$tShip = New-Object System.Windows.Forms.TextBox; $tShip.Text = "普货 包邮"; $tShip.Location = New-Object System.Drawing.Point(370, 175); $tShip.Size = New-Object System.Drawing.Size(150, 24); $card.Controls.Add($tShip)
+$lShip = New-Object System.Windows.Forms.Label; $lShip.Text = "运费模板:"; $lShip.Location = New-Object System.Drawing.Point(320, 178); $lShip.AutoSize = $true; $card.Controls.Add($lShip)
+$tShip = New-Object System.Windows.Forms.ComboBox
+$tShip.DropDownStyle = "DropDown"
+[void]$tShip.Items.AddRange(@("普货 包邮", "菜鸟特货包邮", "带电包邮模板", "巴西仿牌-包邮", "普货 运费自动计算", "特货 运费自动计算", "电池 运费自动计算"))
+$tShip.Text = "普货 包邮"
+$tShip.Location = New-Object System.Drawing.Point(392, 175)
+$tShip.Size = New-Object System.Drawing.Size(170, 24)
+$card.Controls.Add($tShip)
 
-$lPref = New-Object System.Windows.Forms.Label; $lPref.Text = "报价渠道:"; $lPref.Location = New-Object System.Drawing.Point(540, 178); $lPref.AutoSize = $true; $card.Controls.Add($lPref)
+$lPref = New-Object System.Windows.Forms.Label; $lPref.Text = "报价渠道:"; $lPref.Location = New-Object System.Drawing.Point(578, 178); $lPref.AutoSize = $true; $card.Controls.Add($lPref)
 $cPref = New-Object System.Windows.Forms.ComboBox
 $cPref.DropDownStyle = "DropDownList"
 [void]$cPref.Items.AddRange(@("普货最低", "全场最低", "带电最低", "特货最低"))
 $cPref.SelectedIndex = 0
-$cPref.Location = New-Object System.Drawing.Point(616, 175)
-$cPref.Size = New-Object System.Drawing.Size(160, 24)
+$cPref.Location = New-Object System.Drawing.Point(650, 175)
+$cPref.Size = New-Object System.Drawing.Size(150, 24)
 $card.Controls.Add($cPref)
 
 # Action Buttons
@@ -877,9 +889,9 @@ class ClientApp(tk.Tk):
 
         r3b = tk.Frame(card, bg="white"); r3b.pack(fill=tk.X, pady=3)
         tk.Label(r3b, text="AK 分类:", bg="white", width=10, anchor="w").pack(side=tk.LEFT)
-        tk.Entry(r3b, textvariable=self.cat_var, width=20).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Combobox(r3b, textvariable=self.cat_var, values=("自动判断", "阅读镜(Reading Glasses)", "太阳镜(Sunglasses)", "戒指(Rings)", "厨房收纳用品(Kitchen Storage & Organization)", "收纳篮(Storage Baskets)", "手机包/手机壳(Mobile Phone Cases & Covers)"), width=24).pack(side=tk.LEFT, padx=(0, 12))
         tk.Label(r3b, text="运费模板:", bg="white").pack(side=tk.LEFT)
-        tk.Entry(r3b, textvariable=self.ship_var, width=16).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Combobox(r3b, textvariable=self.ship_var, values=("普货 包邮", "菜鸟特货包邮", "带电包邮模板", "巴西仿牌-包邮", "普货 运费自动计算", "特货 运费自动计算", "电池 运费自动计算"), width=18).pack(side=tk.LEFT, padx=(4, 12))
         tk.Label(r3b, text="报价渠道:", bg="white").pack(side=tk.LEFT)
         ttk.Combobox(r3b, textvariable=self.pref_var, values=("普货最低", "全场最低", "带电最低", "特货最低"), width=12, state="readonly").pack(side=tk.LEFT, padx=4)
 

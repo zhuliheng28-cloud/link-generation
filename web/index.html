@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>跨境采集与智能报价协同工作台 · Mac 中央节点</title>
+  <title>采集报价工作台 · Mac 中央节点</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -12,161 +12,121 @@
     <div class="topbar-inner">
       <div class="brand-block">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
             <path d="M2 17l10 5 10-5"></path>
             <path d="M2 12l10 5 10-5"></path>
           </svg>
         </div>
-        <div>
-          <h1>采集报价协同工作台</h1>
-          <p class="subtitle">Windows 录入与算价 · Mac 全自动采集与刊登 · AK 链接实时回传同步</p>
+        <h1>采集报价工作台</h1>
+        <div class="connection-pill" id="sse-pill" data-state="connecting">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="sse-status-text">连接中...</span>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="connection-pill" id="sse-pill" data-state="connecting">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span id="sse-status-text">连接 Mac 节点中...</span>
+        <button type="button" id="btn-tools-menu" class="btn btn-secondary btn-sm" popovertarget="tools-popover">
+          模板与导出 ▾
+        </button>
+        <div id="tools-popover" popover="auto" class="tools-popover">
+          <a class="popover-item" href="/api/template/quote.xlsm" download="新报价表20230504(3).xlsm">下载原版报价表 (.xlsm)</a>
+          <a class="popover-item" href="/api/template/batch.xlsx" download="批量采集上传模板.xlsx">下载批量模板 (.xlsx)</a>
+          <hr class="popover-sep">
+          <a class="popover-item" href="/api/export/results.csv" download="AK上架结果汇总_UTF8.csv">导出结果 CSV (UTF-8)</a>
+          <a class="popover-item" href="/api/export/results.xlsx" download="AK上架结果汇总.xlsx">导出结果 Excel (.xlsx)</a>
+          <hr class="popover-sep">
+          <button type="button" id="btn-copy-lan-url" class="popover-item">复制 Mac 局域网地址</button>
         </div>
-        <a class="btn btn-secondary" href="/api/template/quote.xlsm" download="新报价表20230504(3).xlsm">下载原版报价表</a>
-        <a class="btn btn-secondary" href="/api/template/batch.xlsx" download="批量采集上传模板.xlsx">下载批量模板</a>
-        <a class="btn btn-secondary" href="/api/export/results.csv" download="AK上架结果汇总_UTF8.csv">导出 UTF-8 CSV</a>
-        <a class="btn btn-primary" href="/download/client.zip">下载 Windows 同步客户端</a>
+        <a class="btn btn-primary btn-sm" href="/download/client.zip">下载 Win 客户端</a>
       </div>
     </div>
   </header>
 
+  <div id="config-warning-banner" class="config-banner" role="alert" hidden>
+    <span id="config-warning-text"></span>
+  </div>
+
   <main class="workspace">
-    <!-- Left Column: Task Input, Quote Auto-Calc & File Upload -->
+    <!-- Left Column: Streamlined Task Submission -->
     <section class="panel submit-panel" aria-labelledby="submit-heading">
-      <div class="panel-header">
-        <div>
-          <h2 id="submit-heading">上传采集地址与报价核算</h2>
-          <p class="panel-desc" id="mac-endpoint-info">Mac 中央节点局域网同步就绪</p>
+      <div class="panel-head-compact">
+        <h2 id="submit-heading">新建任务</h2>
+        <div class="mode-tabs" role="tablist" aria-label="录入方式">
+          <button type="button" role="tab" id="tab-manual" class="mode-tab is-active" aria-selected="true" aria-controls="panel-manual">快捷录入</button>
+          <button type="button" role="tab" id="tab-upload" class="mode-tab" aria-selected="false" aria-controls="panel-upload">上传表格</button>
         </div>
       </div>
 
-      <div class="mode-tabs" role="tablist" aria-label="上传方式切换">
-        <button type="button" role="tab" id="tab-manual" class="mode-tab is-active" aria-selected="true" aria-controls="panel-manual">手动录入 / 自动算价</button>
-        <button type="button" role="tab" id="tab-upload" class="mode-tab" aria-selected="false" aria-controls="panel-upload">上传报价表 (.xlsm / .xlsx / .csv)</button>
-      </div>
-
-      <!-- Tab 1: Manual + Live Auto Quote -->
+      <!-- Tab 1: Quick Manual Entry -->
       <div id="panel-manual" role="tabpanel" aria-labelledby="tab-manual">
         <form id="manual-form" novalidate>
           <div class="field">
-            <label for="client-name">Windows 工作台标识 <span aria-hidden="true">*</span></label>
-            <span id="client-name-hint" class="hint">用于区分同一局域网下不同 Windows 电脑提交的任务</span>
-            <input type="text" id="client-name" name="client_name" value="Win-Workstation" maxlength="64" required autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="client-name-hint" data-error="client-name-error">
-            <div id="client-name-error" class="error-msg">请输入工作台标识（例如 Win-01）。</div>
-          </div>
-
-          <div class="field">
-            <label for="source-urls">1688 或其他平台采集地址（支持多行批量粘贴）<span aria-hidden="true">*</span></label>
-            <span id="urls-hint" class="hint">支持 1688、淘宝、天猫、速卖通、拼多多、Amazon 等马帮支持的链接，每行一条</span>
-            <textarea id="source-urls" name="urls" rows="3" required placeholder="https://detail.1688.com/offer/677369913977.html" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="urls-hint" data-error="urls-error"></textarea>
+            <label for="source-urls">采集链接 <span class="label-note">支持多行批量</span></label>
+            <textarea id="source-urls" name="urls" rows="2" required placeholder="粘贴 1688 / 淘宝 / 拼多多商品链接，每行一条" autocorrect="off" autocapitalize="none" spellcheck="false" data-error="urls-error"></textarea>
             <div id="urls-error" class="error-msg">请输入至少一条有效的 http/https 采集地址。</div>
           </div>
 
-          <fieldset class="radio-group">
-            <legend>报价填写方式</legend>
-            <div class="radio-row">
-              <label class="radio-card">
-                <input type="radio" name="quote_mode" value="auto" checked>
-                <span>按克重与成本自动算价（同步报价表规则）</span>
-              </label>
-              <label class="radio-card">
-                <input type="radio" name="quote_mode" value="direct">
-                <span>直接上传已算好报价 ($)</span>
-              </label>
-            </div>
+          <fieldset class="mode-switch">
+            <legend class="visually-hidden">报价方式</legend>
+            <label class="pill-radio">
+              <input type="radio" name="quote_mode" value="auto" checked>
+              <span>成本+克重自动算价</span>
+            </label>
+            <label class="pill-radio">
+              <input type="radio" name="quote_mode" value="direct">
+              <span>直接填美元报价</span>
+            </label>
           </fieldset>
 
           <div id="auto-calc-section" class="calc-box">
             <div class="grid-2">
               <div class="field">
-                <label for="cost-cny">产品成本 (CNY) <span aria-hidden="true">*</span></label>
-                <span id="cost-hint" class="hint">对应报价表 D3（人民币进货价）</span>
-                <input type="text" inputmode="decimal" id="cost-cny" name="cost_cny" value="65" required pattern="^\d+(\.\d{1,4})?$" aria-describedby="cost-hint" data-error="cost-error">
-                <div id="cost-error" class="error-msg">请输入非负数字（例如 65 或 28.5）。</div>
+                <label for="cost-cny">进货成本 (¥)</label>
+                <input type="text" inputmode="decimal" id="cost-cny" name="cost_cny" value="65" required pattern="^\d+(\.\d{1,4})?$" data-error="cost-error">
+                <div id="cost-error" class="error-msg">请输入非负数字（如 65）。</div>
               </div>
 
               <div class="field">
-                <label for="weight-val">产品重量 <span aria-hidden="true">*</span></label>
-                <span id="weight-hint" class="hint">支持克 (g) 或千克 (kg)，自动换算</span>
+                <label for="weight-val">重量 <span id="weight-hint" class="label-note mono">0.680kg</span></label>
                 <div class="input-unit-row">
-                  <input type="text" inputmode="decimal" id="weight-val" name="weight_val" value="680" required pattern="^\d+(\.\d{1,4})?$" aria-describedby="weight-hint" data-error="weight-error">
+                  <input type="text" inputmode="decimal" id="weight-val" name="weight_val" value="680" required pattern="^\d+(\.\d{1,4})?$" data-error="weight-error">
                   <select id="weight-unit" name="weight_unit" aria-label="重量单位">
-                    <option value="g" selected>克 (g)</option>
-                    <option value="kg">千克 (kg)</option>
+                    <option value="g" selected>g</option>
+                    <option value="kg">kg</option>
                   </select>
                 </div>
-                <div id="weight-error" class="error-msg">请输入大于 0 且不超过 2000g (2kg) 的重量。</div>
+                <div id="weight-error" class="error-msg">重量须在 0 ~ 2000g 内。</div>
               </div>
             </div>
 
-            <div class="grid-3">
-              <div class="field">
-                <label for="margin-pct">利润率 (%)</label>
-                <input type="text" inputmode="decimal" id="margin-pct" name="margin_pct" value="20" pattern="^\d+(\.\d{1,2})?$">
-              </div>
-              <div class="field">
-                <label for="exchange-rate">汇率 (CNY/USD)</label>
-                <input type="text" inputmode="decimal" id="exchange-rate" name="exchange_rate" value="6.8" pattern="^\d+(\.\d{1,4})?$">
-              </div>
-              <div class="field">
-                <label for="country-select">目的国家</label>
-                <select id="country-select" name="country">
-                  <option value="巴西" selected>巴西 (Brazil)</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="field">
-              <label for="channel-pref">默认选定报价渠道（对应《新报价表》宏排序）</label>
-              <select id="channel-pref" name="preference">
-                <option value="普货最低" selected>普货最低报价（推荐）</option>
-                <option value="全场最低">全场最低报价</option>
-                <option value="带电最低">含电池最低报价</option>
-                <option value="特货最低">特货最低报价</option>
-              </select>
-            </div>
-
-            <!-- Live Quote Result Box -->
+            <!-- Compact Live Quote Result Strip -->
             <div class="quote-preview" id="live-quote-preview" aria-live="polite">
-              <div class="quote-summary-bar">
-                <div>
-                  <span class="meta-label">选定自动报价</span>
+              <div class="quote-preview-top">
+                <div class="quote-price-col">
                   <strong class="quote-big" id="preview-quote-usd">$28.25</strong>
+                  <span class="quote-meta mono" id="preview-channel">3CQ-普货 (普货)</span>
                 </div>
-                <div>
-                  <span class="meta-label">物流渠道</span>
-                  <span class="mono" id="preview-channel">3CQ-普货 (普货)</span>
-                </div>
-                <div>
-                  <span class="meta-label">运费 / 预估利润</span>
-                  <span class="mono" id="preview-profit">¥81.00 / ¥36.50</span>
-                </div>
+                <button type="button" id="btn-download-preview-xlsx" class="link-btn">导出报价单</button>
               </div>
-              <div class="quote-preview-actions">
-                <button type="button" id="btn-download-preview-xlsx" class="btn btn-secondary btn-sm">下载已填充报价单 (.xlsx)</button>
-              </div>
-              <details class="channels-disclosure">
-                <summary>查看《新报价表20230504(3)》全渠道明细对比</summary>
-                <div class="mini-table-wrap">
-                  <table class="mini-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">物流线路</th>
-                        <th scope="col">属性</th>
-                        <th scope="col">运费(CNY)</th>
-                        <th scope="col">报价($)</th>
-                        <th scope="col">利润(CNY)</th>
-                      </tr>
-                    </thead>
-                    <tbody id="preview-channels-body"></tbody>
-                  </table>
+              <div class="quote-sub mono" id="preview-profit">运费 ¥81.00 · 利 ¥36.50</div>
+              <details class="clean-accordion channels-disclosure">
+                <summary>查看全渠道报价对比</summary>
+                <div class="accordion-body">
+                  <div class="mini-table-wrap">
+                    <table class="mini-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">渠道</th>
+                          <th scope="col">属性</th>
+                          <th scope="col">运费</th>
+                          <th scope="col">报价($)</th>
+                          <th scope="col">利润</th>
+                        </tr>
+                      </thead>
+                      <tbody id="preview-channels-body"></tbody>
+                    </table>
+                  </div>
                 </div>
               </details>
             </div>
@@ -174,107 +134,139 @@
 
           <div id="direct-quote-section" class="calc-box" hidden>
             <div class="field">
-              <label for="direct-price">已算好报价 ($ USD) <span aria-hidden="true">*</span></label>
-              <span id="direct-price-hint" class="hint">直接填入要刊登到 AK 的美元售价，例如 28.25</span>
-              <input type="text" inputmode="decimal" id="direct-price" name="direct_price" placeholder="28.25" pattern="^\d+(\.\d{1,2})?$" aria-describedby="direct-price-hint" data-error="direct-price-error">
-              <div id="direct-price-error" class="error-msg">请输入合法的美元报价（如 19.99）。</div>
+              <label for="direct-price">AK 售价 ($ USD)</label>
+              <input type="text" inputmode="decimal" id="direct-price" name="direct_price" placeholder="例如 28.25" pattern="^\d+(\.\d{1,2})?$" data-error="direct-price-error">
+              <div id="direct-price-error" class="error-msg">请输入大于 0 的美元报价。</div>
             </div>
           </div>
 
-          <div class="grid-2">
-            <div class="field">
-              <label for="shipping-template">AK 运费模板</label>
-              <input type="text" id="shipping-template" name="shipping_template" value="普货 包邮" list="shipping-tpl-list">
-              <datalist id="shipping-tpl-list">
-                <option value="普货 包邮"></option>
-                <option value="特货 包邮"></option>
-              </datalist>
-            </div>
-            <div class="field">
-              <label for="ak-category">AK 商品分类（默认自动判断）</label>
-              <input type="text" id="ak-category" name="category" value="自动判断" list="ak-category-list" placeholder="默认 自动判断，或输入如 Reading Glasses">
-              <datalist id="ak-category-list">
-                <option value="自动判断"></option>
-                <option value="Reading Glasses"></option>
-                <option value="Sunglasses"></option>
-                <option value="Rings"></option>
-                <option value="Kitchen Storage"></option>
-                <option value="Necklaces"></option>
-                <option value="Earrings"></option>
-                <option value="Phone Cases"></option>
-                <option value="Home Storage"></option>
-              </datalist>
-            </div>
-          </div>
+          <!-- Collapsed Secondary Settings (Progressive Disclosure) -->
+          <details id="advanced-options" class="clean-accordion advanced-box">
+            <summary>
+              <span>高级设置</span>
+              <span id="advanced-summary-badge" class="summary-chip">普货 包邮 · 自动分类 · 20%</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="grid-3">
+                <div class="field">
+                  <label for="margin-pct">利润率(%)</label>
+                  <input type="text" inputmode="decimal" id="margin-pct" name="margin_pct" value="20" pattern="^\d+(\.\d{1,2})?$">
+                </div>
+                <div class="field">
+                  <label for="exchange-rate">汇率</label>
+                  <input type="text" inputmode="decimal" id="exchange-rate" name="exchange_rate" value="6.8" pattern="^\d+(\.\d{1,4})?$">
+                </div>
+                <div class="field">
+                  <label for="country-select">国家</label>
+                  <select id="country-select" name="country">
+                    <option value="巴西" selected>巴西</option>
+                  </select>
+                </div>
+              </div>
 
-          <div class="field">
-            <label for="task-note">备注（可选）</label>
-            <input type="text" id="task-note" name="note" maxlength="200" placeholder="例如：主推款 / 客户定制">
-          </div>
+              <div class="field">
+                <label for="channel-pref">报价渠道偏好</label>
+                <select id="channel-pref" name="preference">
+                  <option value="普货最低" selected>普货最低报价（推荐）</option>
+                  <option value="全场最低">全场最低报价</option>
+                  <option value="带电最低">含电池最低报价</option>
+                  <option value="特货最低">特货最低报价</option>
+                </select>
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label for="shipping-template">AK 运费模板</label>
+                  <input type="text" id="shipping-template" name="shipping_template" value="普货 包邮" list="shipping-tpl-list">
+                </div>
+                <div class="field">
+                  <label for="ak-category">AK 商品分类</label>
+                  <input type="text" id="ak-category" name="category" value="自动判断" list="ak-category-list" placeholder="自动判断">
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="field">
+                  <label for="client-name">终端标识</label>
+                  <input type="text" id="client-name" name="client_name" value="Win-Workstation" maxlength="64" required autocorrect="off" autocapitalize="none" spellcheck="false" data-error="client-name-error">
+                  <div id="client-name-error" class="error-msg">请输入终端名称。</div>
+                </div>
+                <div class="field">
+                  <label for="task-note">备注</label>
+                  <input type="text" id="task-note" name="note" maxlength="200" placeholder="可选">
+                </div>
+              </div>
+            </div>
+          </details>
 
           <div id="manual-form-feedback" class="inline-alert" role="status" aria-live="polite" hidden></div>
 
           <button type="submit" id="btn-submit-manual" class="btn btn-primary btn-block">
-            同步到 Mac 并开始全自动采集上架
+            同步到 Mac 并开始上架
           </button>
         </form>
       </div>
 
-      <!-- Tab 2: Excel / CSV Quote Sheet Upload -->
+      <!-- Tab 2: Upload Quote Sheet -->
       <div id="panel-upload" role="tabpanel" aria-labelledby="tab-upload" hidden>
         <form id="upload-form" novalidate>
           <div class="field">
-            <label for="upload-file-input">选择《新报价表20230504(3).xlsm》或批量表格 (.xlsm / .xlsx / .csv) <span aria-hidden="true">*</span></label>
-            <span id="upload-file-hint" class="hint">支持原版带宏报价表、批量算价 Excel，以及 Windows UTF-8 / GBK 编码 CSV（不会乱码）</span>
+            <label for="upload-file-input">报价表文件 <span class="label-note">.xlsm / .xlsx / .csv</span></label>
             <div class="dropzone" id="file-dropzone">
-              <input type="file" id="upload-file-input" name="file" accept=".xlsm,.xlsx,.csv" required aria-describedby="upload-file-hint" data-error="upload-file-error">
-              <p class="dropzone-title" id="dropzone-label">点击选择文件，或将报价表拖拽至此</p>
-              <p class="dropzone-sub">单文件上限 10MB；自动识别已算好报价或根据成本+克重自动套用宏公式</p>
+              <input type="file" id="upload-file-input" name="file" accept=".xlsm,.xlsx,.csv" required data-error="upload-file-error">
+              <p class="dropzone-title" id="dropzone-label">点击选择或拖拽报价表至此</p>
+              <p class="dropzone-sub">自动识别 UTF-8 / GBK 编码与《新报价表》宏公式</p>
             </div>
-            <div id="upload-file-error" class="error-msg">请选择 .xlsm、.xlsx 或 .csv 格式的报价表文件。</div>
+            <div id="upload-file-error" class="error-msg">请选择 .xlsm、.xlsx 或 .csv 文件。</div>
           </div>
 
           <div class="field">
-            <label for="upload-fallback-url">补充采集地址（上传单品《新报价表》时填写）</label>
-            <span id="fallback-url-hint" class="hint">原版《新报价表20230504(3).xlsm》无链接列，可在此填入对应的 1688/平台地址</span>
-            <input type="url" id="upload-fallback-url" name="fallback_url" placeholder="https://detail.1688.com/offer/..." autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="fallback-url-hint">
+            <label for="upload-fallback-url">补充采集链接 <span class="label-note">单品原版表无链接列时填写</span></label>
+            <input type="url" id="upload-fallback-url" name="fallback_url" placeholder="https://detail.1688.com/offer/..." autocorrect="off" autocapitalize="none" spellcheck="false">
           </div>
 
-          <div class="grid-2">
-            <div class="field">
-              <label for="upload-shipping-template">AK 运费模板（原版表无此列时使用）</label>
-              <input type="text" id="upload-shipping-template" name="shipping_template" value="普货 包邮" list="shipping-tpl-list">
+          <details id="upload-advanced-options" class="clean-accordion advanced-box">
+            <summary>
+              <span>默认上架设置</span>
+              <span id="upload-summary-badge" class="summary-chip">普货 包邮 · 自动分类</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="upload-shipping-template">AK 运费模板</label>
+                  <input type="text" id="upload-shipping-template" name="shipping_template" value="普货 包邮" list="shipping-tpl-list">
+                </div>
+                <div class="field">
+                  <label for="upload-category">AK 商品分类</label>
+                  <input type="text" id="upload-category" name="category" value="自动判断" list="ak-category-list">
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="upload-channel-pref">默认渠道偏好</label>
+                  <select id="upload-channel-pref" name="preference">
+                    <option value="普货最低" selected>普货最低报价（推荐）</option>
+                    <option value="全场最低">全场最低报价</option>
+                    <option value="带电最低">含电池最低报价</option>
+                    <option value="特货最低">特货最低报价</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="upload-client-name">终端标识</label>
+                  <input type="text" id="upload-client-name" name="client_name" value="Win-Workstation" maxlength="64">
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="upload-category">AK 商品分类（默认自动判断）</label>
-              <input type="text" id="upload-category" name="category" value="自动判断" list="ak-category-list" placeholder="默认 自动判断，或输入如 Reading Glasses">
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label for="upload-channel-pref">默认选定报价渠道</label>
-              <select id="upload-channel-pref" name="preference">
-                <option value="普货最低" selected>普货最低报价（推荐）</option>
-                <option value="全场最低">全场最低报价</option>
-                <option value="带电最低">含电池最低报价</option>
-                <option value="特货最低">特货最低报价</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="upload-client-name">Windows 工作台标识</label>
-              <input type="text" id="upload-client-name" name="client_name" value="Win-Workstation" maxlength="64">
-            </div>
-          </div>
+          </details>
 
           <div class="action-row">
-            <button type="button" id="btn-parse-file" class="btn btn-secondary">解析并预览报价</button>
-            <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>确认全部同步到 Mac</button>
+            <button type="button" id="btn-parse-file" class="btn btn-secondary">解析预览</button>
+            <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>确认同步到 Mac</button>
           </div>
         </form>
 
         <div id="upload-preview-area" class="upload-preview" hidden>
-          <h3>解析结果预览（共 <span id="parsed-count">0</span> 条）</h3>
+          <p class="preview-count-line">解析结果（共 <strong id="parsed-count">0</strong> 条）</p>
           <div class="mini-table-wrap">
             <table class="mini-table">
               <thead>
@@ -283,7 +275,7 @@
                   <th scope="col">采集地址</th>
                   <th scope="col">成本/克重</th>
                   <th scope="col">报价($)</th>
-                  <th scope="col">匹配渠道</th>
+                  <th scope="col">渠道</th>
                 </tr>
               </thead>
               <tbody id="upload-preview-body"></tbody>
@@ -294,20 +286,28 @@
       </div>
     </section>
 
-    <!-- Right Column: Live Queue & Synced AK Links -->
+    <!-- Right Column: Clean 4-Column Zero-Overflow Task Queue -->
     <section class="panel board-panel" aria-labelledby="board-heading">
-      <div class="panel-header board-header">
-        <div>
-          <h2 id="board-heading">Mac 处理队列与 AK 链接回传看板</h2>
-          <p class="panel-desc" id="queue-stats-summary">统计加载中...</p>
+      <div class="board-toolbar">
+        <div class="board-title-row">
+          <h2 id="board-heading">任务队列</h2>
+          <span class="stats-inline" id="queue-stats-summary">同步中...</span>
         </div>
 
-        <search class="board-search">
-          <form id="filter-form">
-            <label for="search-input" class="visually-hidden">搜索任务号、SKU 或链接</label>
-            <input type="search" id="search-input" name="q" placeholder="筛选 SKU / 链接 / 状态...">
-          </form>
-        </search>
+        <div class="board-controls">
+          <div class="status-filters" role="group" aria-label="按状态筛选">
+            <button type="button" class="filter-chip is-active" data-status="ALL">全部</button>
+            <button type="button" class="filter-chip" data-status="ACTIVE">进行中</button>
+            <button type="button" class="filter-chip" data-status="SUCCESS">已上架</button>
+            <button type="button" class="filter-chip" data-status="FAILED">异常</button>
+          </div>
+          <search class="board-search">
+            <form id="filter-form">
+              <label for="search-input" class="visually-hidden">搜索任务号、SKU 或链接</label>
+              <input type="search" id="search-input" name="q" placeholder="搜索 SKU / 链接...">
+            </form>
+          </search>
+        </div>
       </div>
 
       <div id="tasks-table-container" tabindex="0" role="region" aria-labelledby="board-heading" class="table-wrapper">
@@ -315,18 +315,15 @@
           <caption class="visually-hidden">采集与 AK 链接同步任务列表</caption>
           <thead>
             <tr>
-              <th scope="col">任务编号</th>
-              <th scope="col">来源 / 终端</th>
-              <th scope="col">成本与克重</th>
-              <th scope="col">报价 / 渠道</th>
-              <th scope="col">当前进度</th>
-              <th scope="col">主SKU与AK链接（自动同步）</th>
-              <th scope="col">操作</th>
+              <th scope="col">任务与商品</th>
+              <th scope="col">报价</th>
+              <th scope="col">状态</th>
+              <th scope="col">AK 链接与操作</th>
             </tr>
           </thead>
           <tbody id="tasks-tbody">
             <tr>
-              <td colspan="7" class="empty-cell">正在同步 Mac 队列数据...</td>
+              <td colspan="4" class="empty-cell">正在同步 Mac 队列数据...</td>
             </tr>
           </tbody>
         </table>
@@ -335,14 +332,39 @@
   </main>
 
   <footer class="footer-bar">
-    <span>局域网同步协议：UTF-8 无损编码 · SSE 实时回传 · 报价引擎与《新报价表20230504(3).xlsm》公式完全一致</span>
+    <span id="mac-endpoint-info">Mac 局域网同步就绪</span>
     <span id="footer-lan-url" class="mono"></span>
   </footer>
+
+  <!-- Shared Datalists (populated dynamically with verified real AK metadata) -->
+  <datalist id="shipping-tpl-list">
+    <option value="普货 包邮"></option>
+    <option value="菜鸟特货包邮"></option>
+    <option value="带电包邮模板"></option>
+    <option value="巴西仿牌-包邮"></option>
+    <option value="普货 运费自动计算"></option>
+    <option value="特货 运费自动计算"></option>
+    <option value="电池 运费自动计算"></option>
+  </datalist>
+
+  <datalist id="ak-category-list">
+    <option value="自动判断"></option>
+    <option value="阅读镜(Reading Glasses)"></option>
+    <option value="太阳镜(Sunglasses)"></option>
+    <option value="戒指(Rings)"></option>
+    <option value="项链(Necklace)"></option>
+    <option value="耳饰(Earrings)"></option>
+    <option value="厨房收纳用品(Kitchen Storage &amp; Organization)"></option>
+    <option value="收纳篮(Storage Baskets)"></option>
+    <option value="手机包/手机壳(Mobile Phone Cases &amp; Covers)"></option>
+    <option value="桌面装饰灯(Table Lamps)"></option>
+    <option value="耳机(Earphones &amp; Headphones)"></option>
+  </datalist>
 
   <!-- Task Detail Modal -->
   <dialog id="detail-dialog" closedby="any" aria-labelledby="detail-title">
     <div class="dialog-head">
-      <h2 id="detail-title">任务详情与全渠道报价单</h2>
+      <h2 id="detail-title">任务明细</h2>
       <form method="dialog">
         <button type="submit" value="close" class="btn btn-secondary btn-sm" aria-label="关闭弹窗">关闭</button>
       </form>

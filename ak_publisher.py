@@ -45,41 +45,124 @@ async def _find_matching_row(container, main_sku: str, keywords: list):
     return None
 
 
+AK_SHIPPING_TEMPLATES = [
+    "普货 包邮",
+    "菜鸟特货包邮",
+    "带电包邮模板",
+    "巴西仿牌-包邮",
+    "普货 运费自动计算",
+    "特货 运费自动计算",
+    "电池 运费自动计算",
+    "美国无忧包邮",
+    "智利包邮",
+    "法国包邮",
+    "西班牙包邮",
+]
+
+AK_SHIPPING_ALIASES = {
+    "特货包邮": "菜鸟特货包邮",
+    "菜鸟特货": "菜鸟特货包邮",
+    "带电包邮": "带电包邮模板",
+    "电池包邮": "带电包邮模板",
+    "仿牌包邮": "巴西仿牌-包邮",
+    "巴西仿牌包邮": "巴西仿牌-包邮",
+    "普货自动计算": "普货 运费自动计算",
+    "特货自动计算": "特货 运费自动计算",
+    "电池自动计算": "电池 运费自动计算",
+    "带电自动计算": "电池 运费自动计算",
+}
+
+AK_CATEGORY_PRESETS = [
+    "自动判断",
+    "阅读镜(Reading Glasses)",
+    "太阳镜(Sunglasses)",
+    "戒指(Rings)",
+    "项链(Necklace)",
+    "耳饰(Earrings)",
+    "手链(Bracelets)",
+    "厨房收纳用品(Kitchen Storage & Organization)",
+    "收纳篮(Storage Baskets)",
+    "手机包/手机壳(Mobile Phone Cases & Covers)",
+    "桌面装饰灯(Table Lamps)",
+    "耳机(Earphones & Headphones)",
+    "双肩背包(Backpacks)",
+    "Quartz Wristwatches",
+    "T恤(T-Shirts)",
+    "连衣裙(Dresses)",
+    "男士休闲鞋(Men's Casual Shoes)",
+    "Makeup Tools & Accessories",
+    "养猫用品(Cat Supplies)",
+    "养狗用品(Dog Supplies)",
+]
+
+_CATEGORY_NOISE_PATTERNS = (
+    "urine bag",
+    "sex toy",
+    "dental storage",
+    "shoe film",
+    "birdwatching",
+    "key rings",
+    "car lights",
+    "dispenser robot",
+)
+
+
 def infer_ak_category(zh_title: str = "", en_title: str = "") -> str:
-    """Infer an English AK Dropshipping category search keyword from Chinese/English product titles."""
+    """Infer a verified AK Dropshipping leaf category name from Chinese/English product titles."""
     zh = (zh_title or "").strip().lower()
     en = (en_title or "").strip().lower()
     combined = f"{zh} {en}"
 
     zh_en_rules = [
-        (("老花", "近视", "防蓝光", "镜片", "眼镜"), (r"\b(?:reading\s+glass|eyeglass|lens\s+patch|lens\s+sticker|spectacle)s?\b",), "Reading Glasses"),
-        (("太阳镜", "墨镜", "偏光镜"), (r"\bsunglass",), "Sunglasses"),
-        (("台灯", "小夜灯", "吊灯", "壁灯", "灯带", "露营灯", "补光灯"), (r"\b(?:lamp|night\s+light|ring\s+light|lantern|chandelier)s?\b",), "Lighting"),
-        (("手机壳", "保护壳", "手机套", "手机膜"), (r"\b(?:phone\s+case|iphone\s+case|mobile\s+cover|screen\s+protector)\b",), "Phone Cases"),
-        (("项链", "吊坠", "锁骨链", "颈链"), (r"\b(?:necklace|pendant|choker)s?\b",), "Necklaces"),
-        (("耳环", "耳钉", "耳坠", "耳夹"), (r"\b(?:earring|ear\s+stud)s?\b",), "Earrings"),
-        (("手链", "手镯", "手串", "脚链"), (r"\b(?:bracelet|bangle|anklet)s?\b",), "Bracelets"),
-        (("手表", "腕表", "智能表"), (r"\b(?:wristwatch|smartwatch|watch(?:es)?)\b",), "Watches"),
-        (("戒指", "指环", "戒圈"), (r"(?<!key\s)\brings?\b", r"\bsignet\b"), "Rings"),
-        (("沥水", "水槽", "厨房", "碗架", "砧板", "菜板", "餐具", "厨具"), (r"\b(?:kitchen|drain\s+basket|dish\s+rack|sink|cutlery|utensil|cookware)\b",), "Kitchen Storage"),
-        (("收纳", "置物", "衣架", "鞋架", "整理箱"), (r"\b(?:storage|organizer|rack|shelf|hanger)s?\b",), "Home Storage"),
-        (("耳机", "蓝牙耳机", "音响", "音箱", "麦克风"), (r"\b(?:headphone|earphone|earbud|speaker)s?\b",), "Headphones"),
-        (("背包", "双肩包", "斜挎包", "手提包", "钱包", "女包", "男包"), (r"\b(?:backpack|handbag|crossbody|tote\s+bag|wallet)s?\b",), "Bags"),
-        (("化妆", "口红", "眼影", "粉底", "美妆", "粉扑", "美甲"), (r"\b(?:makeup|cosmetic|lipstick|eyeshadow|beauty)\b",), "Makeup"),
-        (("宠物", "猫抓板", "牵引绳", "猫窝", "狗窝"), (r"\b(?:pet\s+suppl|dog|cat|leash|collar)\b",), "Pet Supplies"),
-        (("连衣裙", "t恤", "外套", "衬衫", "西服", "西装", "裤子", "内衣", "文胸", "卫衣"), (r"\b(?:dress|shirt|t-shirt|jacket|hoodie|suit|pants|lingerie|underwear|bra)s?\b",), "Clothing"),
-        (("运动鞋", "凉鞋", "拖鞋", "靴子", "皮鞋"), (r"\b(?:shoe|sneaker|boot|slipper|sandal)s?\b",), "Shoes"),
-        (("玩具", "积木", "模型", "手办", "玩偶"), (r"\b(?:toy|puzzle|building\s+block|plush)s?\b",), "Toys"),
-        (("瑜伽", "健身", "哑铃", "跳绳"), (r"\b(?:fitness|yoga|gym|dumbbell|sport)s?\b",), "Sports & Outdoors"),
-        (("工具", "螺丝", "扳手", "电钻", "五金"), (r"\b(?:wrench|screwdriver|drill|hardware\s+tool)s?\b",), "Tools"),
-        (("饰品", "首饰", "宝石"), (r"\b(?:jewelry|gemstone)\b",), "Jewelry"),
+        (("老花", "近视", "防蓝光", "镜片", "眼镜"), (r"\b(?:reading\s+glass|eyeglass|lens\s+patch|lens\s+sticker|spectacle)s?\b",), "阅读镜(Reading Glasses)"),
+        (("太阳镜", "墨镜", "偏光镜"), (r"\bsunglass",), "太阳镜(Sunglasses)"),
+        (("手机膜", "钢化膜", "屏幕保护膜"), (r"\bscreen\s+protector",), "屏幕保护用品(Screen Protectors)"),
+        (("手机壳", "保护壳", "手机套"), (r"\b(?:phone\s+case|iphone\s+case|mobile\s+cover)s?\b",), "手机包/手机壳(Mobile Phone Cases & Covers)"),
+        (("台灯", "小夜灯", "吊灯", "壁灯", "灯带", "露营灯", "补光灯"), (r"\b(?:lamp|night\s+light|ring\s+light|lantern|chandelier)s?\b",), "桌面装饰灯(Table Lamps)"),
+        (("吊坠",), (r"\bpendants?\b",), "项链吊坠(Pendants)"),
+        (("项链", "锁骨链", "颈链"), (r"\b(?:necklace|choker)s?\b",), "项链(Necklace)"),
+        (("耳环", "耳钉", "耳坠", "耳夹", "耳饰"), (r"\b(?:earring|ear\s+stud)s?\b",), "耳饰(Earrings)"),
+        (("手镯",), (r"\bbangles?\b",), "手镯(Bangles)"),
+        (("脚链",), (r"\banklets?\b",), "脚链(Anklets)"),
+        (("手链", "手串"), (r"\bbracelets?\b",), "手链(Bracelets)"),
+        (("手表", "腕表", "智能表", "石英表", "机械表"), (r"\b(?:wristwatch|smartwatch|watch(?:es)?)\b",), "Quartz Wristwatches"),
+        (("戒指", "指环", "戒圈"), (r"(?<!key\s)\brings?\b", r"\bsignet\b"), "戒指(Rings)"),
+        (("沥水", "水槽", "厨房", "碗架", "砧板", "菜板", "餐具", "厨具"), (r"\b(?:kitchen|drain\s+basket|dish\s+rack|sink|cutlery|utensil|cookware)\b",), "厨房收纳用品(Kitchen Storage & Organization)"),
+        (("收纳盒", "收纳箱", "整理箱"), (r"\b(?:storage\s+box|storage\s+bin)s?\b",), "Storage Boxes & Bins"),
+        (("收纳", "置物", "衣架", "鞋架"), (r"\b(?:storage|organizer|rack|shelf|hanger)s?\b",), "收纳篮(Storage Baskets)"),
+        (("音箱", "音响"), (r"\bspeakers?\b",), "扬声器/音箱(Speakers)"),
+        (("耳机", "蓝牙耳机", "耳塞"), (r"\b(?:headphone|earphone|earbud)s?\b",), "耳机(Earphones & Headphones)"),
+        (("充电器", "充电头", "快充"), (r"\bchargers?\b",), "充电器(Chargers)"),
+        (("数据线", "充电线"), (r"\b(?:usb\s+cable|charging\s+cable|data\s+cable)s?\b",), "数码线材(Digital Cables)"),
+        (("化妆包",), (r"\bcosmetic\s+bag",), "化妆包(Cosmetic Bags & Cases)"),
+        (("钱包", "卡包", "零钱包"), (r"\b(?:wallet|coin\s+purse|card\s+holder)s?\b",), "钱包(Wallets)"),
+        (("背包", "双肩包", "斜挎包", "手提包", "女包", "男包", "书包"), (r"\b(?:backpack|handbag|crossbody|tote\s+bag)s?\b",), "双肩背包(Backpacks)"),
+        (("化妆", "口红", "眼影", "粉底", "美妆", "粉扑", "美甲"), (r"\b(?:makeup|cosmetic|lipstick|eyeshadow|beauty)\b",), "Makeup Tools & Accessories"),
+        (("猫抓板", "猫窝", "养猫", "猫砂", "猫玩具"), (r"\bcat\s+(?:toy|bed|bowl|tree|collar|suppl)",), "养猫用品(Cat Supplies)"),
+        (("宠物", "牵引绳", "狗窝", "狗链", "养狗"), (r"\b(?:pet\s+suppl|dog|leash|collar)\b",), "养狗用品(Dog Supplies)"),
+        (("连衣裙",), (r"\bdresses?\b",), "连衣裙(Dresses)"),
+        (("卫衣", "帽衫"), (r"\b(?:hoodie|sweatshirt)s?\b",), "卫衣帽衫(Hoodies & Sweatshirts)"),
+        (("西服", "西装"), (r"\b(?:suits?|blazers?)\b",), "西服套装(Suits)"),
+        (("外套", "夹克", "风衣"), (r"\b(?:jacket|coat|trench)s?\b",), "夹克(Jackets)"),
+        (("内衣", "文胸", "睡衣"), (r"\b(?:pajama|lingerie|underwear|bra)s?\b",), "Pajama Sets"),
+        (("t恤", "衬衫", "上衣", "裤子"), (r"\b(?:t-shirt|shirt|pants)s?\b",), "T恤(T-Shirts)"),
+        (("拖鞋",), (r"\bslippers?\b",), "男士拖鞋(Men's Slippers)"),
+        (("凉鞋",), (r"\bsandals?\b",), "男士凉鞋(Men's Sandals)"),
+        (("运动鞋", "靴子", "皮鞋", "休闲鞋"), (r"\b(?:shoe|sneaker|boot)s?\b",), "男士休闲鞋(Men's Casual Shoes)"),
+        (("积木",), (r"\bbuilding\s+blocks?\b",), "积木(Blocks)"),
+        (("玩具", "模型", "手办", "玩偶", "毛绒"), (r"\b(?:toy|puzzle|plush|doll)s?\b",), "填充/毛绒动物(Stuffed & Plush Animals)"),
+        (("瑜伽",), (r"\byoga\b",), "瑜伽用品(Yoga Equipment)"),
+        (("健身", "哑铃", "跳绳", "运动"), (r"\b(?:fitness|gym|dumbbell|sport)s?\b",), "便携健身器材(Portable Fitness Equipment)"),
+        (("扳手",), (r"\bwrench(?:es)?\b",), "扳手(Wrench)"),
+        (("螺丝刀", "工具", "电钻", "五金"), (r"\b(?:screwdriver|drill|hardware\s+tool)s?\b",), "螺丝刀(Screwdriver)"),
+        (("饰品", "首饰", "宝石"), (r"\b(?:jewelry|gemstone)\b",), "首饰套装(Jewelry Sets)"),
     ]
     for zh_kws, en_pats, cat in zh_en_rules:
         if any(k in combined for k in zh_kws):
             return cat
         if any(re.search(pat, en) for pat in en_pats):
             return cat
-    return "Home & Garden"
+    return "收纳篮(Storage Baskets)"
 
 
 async def _wait_modal_loaded(modal, timeout_ms: int = 15000) -> None:
@@ -110,15 +193,74 @@ async def _select_online_title_link(online_row, keywords: list):
     return candidates.first
 
 
-async def _select_category_option(page, cat_item, cat_name: str) -> str:
-    """Search AK category cascader with full phrase first, then multi-word keyword fallback (visible options only)."""
-    words = [w for w in re.split(r"[\s&,/]+", (cat_name or "").strip()) if len(w) >= 3]
-    candidates = []
-    for term in [cat_name] + words + ["Home", "Accessories"]:
-        t = (term or "").strip()
-        if t and t not in candidates:
-            candidates.append(t)
+def _build_category_search_terms(cat_name: str) -> list:
+    """Build ordered search terms supporting bilingual '中文(English)' and plain keywords."""
+    raw = (cat_name or "").strip()
+    terms = []
+    if raw:
+        terms.append(raw)
+        m_bi = re.match(r"^(.+?)\(([^()]+)\)$", raw)
+        if m_bi:
+            zh_part = m_bi.group(1).strip()
+            en_part = m_bi.group(2).strip()
+            if en_part:
+                terms.append(en_part)
+            if zh_part:
+                terms.append(zh_part)
+    words = [w for w in re.split(r"[\s&,/()]+", raw) if len(w) >= 3]
+    for t in words + ["收纳篮(Storage Baskets)", "Storage Baskets", "Home"]:
+        t_clean = (t or "").strip()
+        if t_clean and t_clean not in terms:
+            terms.append(t_clean)
+    return terms
 
+
+async def _pick_best_visible_category_option(opt_locator, term: str):
+    """Pick the best visible option, preferring exact leaf matches and avoiding known false-positive leaves."""
+    cnt = await opt_locator.count()
+    if cnt <= 0:
+        return None
+    term_low = term.lower()
+    explicit_noise = {p for p in _CATEGORY_NOISE_PATTERNS if p in term_low}
+    scored = []
+    limit = min(cnt, 25)
+    for i in range(limit):
+        opt = opt_locator.nth(i)
+        try:
+            txt = (await opt.inner_text() or "").strip()
+        except Exception:
+            continue
+        if not txt:
+            continue
+        low = txt.lower()
+        if term_low not in low:
+            continue
+        leaf_low = low.split("/")[-1].strip()
+        is_noise = any(p in low and p not in explicit_noise for p in _CATEGORY_NOISE_PATTERNS)
+        score = 0
+        if leaf_low == term_low:
+            score += 100
+        elif leaf_low.endswith(f"({term_low})") or leaf_low.startswith(f"{term_low}("):
+            score += 90
+        elif term_low in leaf_low:
+            score += 50
+        else:
+            score += 10
+        if is_noise:
+            score -= 80
+        scored.append((score, -len(leaf_low), i, opt))
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+        return scored[0][3]
+    matched = opt_locator.filter(has_text=term).first
+    if await matched.count() > 0:
+        return matched
+    return None
+
+
+async def _select_category_option(page, cat_item, cat_name: str) -> str:
+    """Search AK category cascader using bilingual/leaf-aware priority and safe disambiguation."""
+    candidates = _build_category_search_terms(cat_name)
     opt_locator = page.locator(".arco-select-option:visible, .arco-cascader-option:visible")
     for term in candidates:
         await cat_item.click()
@@ -130,9 +272,9 @@ async def _select_category_option(page, cat_item, cat_name: str) -> str:
             await opt_locator.first.wait_for(state="visible", timeout=2500)
         except Exception:
             continue
-        matched = opt_locator.filter(has_text=term).first
-        if await matched.count() > 0:
-            await matched.click()
+        picked = await _pick_best_visible_category_option(opt_locator, term)
+        if picked is not None:
+            await picked.click()
             await asyncio.sleep(1.5)
             return term
     # Last-resort fallback: if any visible option remains after trying all candidate terms
@@ -144,21 +286,35 @@ async def _select_category_option(page, cat_item, cat_name: str) -> str:
 
 
 async def _pick_shipping_option(page, tpl_name: str):
-    """Match AK shipping template option normalizing whitespace (e.g. 普货包邮 <-> 普货 包邮)."""
-    target_norm = re.sub(r"\s+", "", (tpl_name or "普货 包邮").strip())
+    """Match AK shipping template option normalizing whitespace and mapping real AK template aliases."""
+    raw_name = (tpl_name or "普货 包邮").strip()
+    target_norm = re.sub(r"\s+", "", raw_name)
+    alias_target = AK_SHIPPING_ALIASES.get(target_norm, "")
+    alias_norm = re.sub(r"\s+", "", alias_target) if alias_target else ""
+
     options = page.locator(".arco-select-option:visible")
     cnt = await options.count()
     if cnt == 0:
         options = page.locator(".arco-select-option")
         cnt = await options.count()
+
+    texts = []
     for i in range(cnt):
         opt = options.nth(i)
         txt = re.sub(r"\s+", "", (await opt.inner_text() or "").strip())
+        texts.append((opt, txt))
+
+    # 1. Exact or substring match against requested template name
+    for opt, txt in texts:
         if txt == target_norm or (target_norm and target_norm in txt):
             return opt
-    for i in range(cnt):
-        opt = options.nth(i)
-        txt = re.sub(r"\s+", "", (await opt.inner_text() or "").strip())
+    # 2. Match against real AK template alias (e.g. 特货包邮 -> 菜鸟特货包邮, 带电包邮 -> 带电包邮模板)
+    if alias_norm:
+        for opt, txt in texts:
+            if txt == alias_norm or alias_norm in txt:
+                return opt
+    # 3. Safe fallback to default 普货包邮
+    for opt, txt in texts:
         if "普货包邮" in txt:
             return opt
     return options.first
@@ -209,6 +365,7 @@ async def execute_ak_pipeline(
     category: str = "自动判断",
     headless: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+    task_id: str = "",
 ) -> Dict[str, Any]:
     """
     全自动执行 AK Dropshipping 后台流程:
@@ -509,6 +666,15 @@ async def execute_ak_pipeline(
                 "frontend_url": target_url,
                 "direct_product_url": direct_url,
             }
+        except Exception:
+            if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+                try:
+                    err_shot = os.path.join(SCREENSHOTS_DIR, f"error_{task_id}.png")
+                    if ctx.pages:
+                        await ctx.pages[-1].screenshot(path=err_shot, timeout=5000)
+                except Exception:
+                    pass
+            raise
         finally:
             try:
                 await ctx.close()

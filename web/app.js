@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const CLIENT_STORAGE_KEY = "ak_hub_client_name";
+
   const state = {
     tasks: [],
     parsedUploadItems: [],
@@ -8,7 +10,9 @@
     calcTimer: null,
     eventSource: null,
     filterQuery: "",
+    statusFilter: "ALL",
     maxWeightG: 2000,
+    primaryLanUrl: window.location.origin,
     toastSeq: 0,
     pendingToasts: [],
   };
@@ -16,6 +20,10 @@
   const els = {
     ssePill: document.getElementById("sse-pill"),
     sseStatusText: document.getElementById("sse-status-text"),
+    toolsPopover: document.getElementById("tools-popover"),
+    btnCopyLanUrl: document.getElementById("btn-copy-lan-url"),
+    configBanner: document.getElementById("config-warning-banner"),
+    configBannerText: document.getElementById("config-warning-text"),
     macEndpointInfo: document.getElementById("mac-endpoint-info"),
     footerLanUrl: document.getElementById("footer-lan-url"),
     tabManual: document.getElementById("tab-manual"),
@@ -39,6 +47,8 @@
     shippingTemplate: document.getElementById("shipping-template"),
     akCategory: document.getElementById("ak-category"),
     taskNote: document.getElementById("task-note"),
+    advancedOptions: document.getElementById("advanced-options"),
+    advancedSummaryBadge: document.getElementById("advanced-summary-badge"),
     previewQuoteUsd: document.getElementById("preview-quote-usd"),
     previewChannel: document.getElementById("preview-channel"),
     previewProfit: document.getElementById("preview-profit"),
@@ -55,6 +65,7 @@
     uploadCategory: document.getElementById("upload-category"),
     uploadChannelPref: document.getElementById("upload-channel-pref"),
     uploadClientName: document.getElementById("upload-client-name"),
+    uploadSummaryBadge: document.getElementById("upload-summary-badge"),
     btnParseFile: document.getElementById("btn-parse-file"),
     btnSubmitBatch: document.getElementById("btn-submit-batch"),
     uploadPreviewArea: document.getElementById("upload-preview-area"),
@@ -64,7 +75,10 @@
     queueStatsSummary: document.getElementById("queue-stats-summary"),
     filterForm: document.getElementById("filter-form"),
     searchInput: document.getElementById("search-input"),
+    statusFilterBtns: Array.from(document.querySelectorAll(".filter-chip")),
     tasksTbody: document.getElementById("tasks-tbody"),
+    shippingDatalist: document.getElementById("shipping-tpl-list"),
+    categoryDatalist: document.getElementById("ak-category-list"),
     detailDialog: document.getElementById("detail-dialog"),
     detailTitle: document.getElementById("detail-title"),
     detailBody: document.getElementById("detail-body"),
@@ -103,6 +117,51 @@
     container.textContent = "";
   }
 
+  function hideToolsPopover() {
+    if (!els.toolsPopover) return;
+    if (typeof els.toolsPopover.hidePopover === "function") {
+      try { els.toolsPopover.hidePopover(); } catch {}
+    } else {
+      els.toolsPopover.classList.remove(":popover-open");
+    }
+  }
+
+  function updateSummaryBadges() {
+    if (els.advancedSummaryBadge) {
+      const tpl = els.shippingTemplate.value.trim() || "普货 包邮";
+      const cat = els.akCategory.value.trim() || "自动判断";
+      const shortCat = cat === "自动判断" ? "自动分类" : cat.split("(")[0];
+      const m = els.marginPct.value.trim() || "20";
+      els.advancedSummaryBadge.textContent = `${tpl} · ${shortCat} · ${m}%`;
+    }
+    if (els.uploadSummaryBadge) {
+      const uTpl = els.uploadShippingTemplate.value.trim() || "普货 包邮";
+      const uCat = els.uploadCategory.value.trim() || "自动判断";
+      const shortUCat = uCat === "自动判断" ? "自动分类" : uCat.split("(")[0];
+      els.uploadSummaryBadge.textContent = `${uTpl} · ${shortUCat}`;
+    }
+  }
+
+  function restoreSavedClientName() {
+    try {
+      const saved = window.localStorage.getItem(CLIENT_STORAGE_KEY);
+      if (saved && saved.trim()) {
+        els.clientName.value = saved.trim();
+        els.uploadClientName.value = saved.trim();
+      }
+    } catch {}
+  }
+
+  function persistClientName(name) {
+    const clean = (name || "").trim();
+    if (!clean) return;
+    try {
+      window.localStorage.setItem(CLIENT_STORAGE_KEY, clean);
+    } catch {}
+    if (els.clientName.value !== clean) els.clientName.value = clean;
+    if (els.uploadClientName.value !== clean) els.uploadClientName.value = clean;
+  }
+
   function applyNumericCustomValidity(field) {
     if (!field || field.disabled) return;
     if (field === els.weightVal) {
@@ -134,7 +193,6 @@
     if (field.setCustomValidity) field.setCustomValidity("");
   }
 
-  // Accessible validation sync following validate-input-after-interaction guidance
   function setupValidationSync() {
     const linkError = (input, shown) => {
       const errId = input.dataset.error;
@@ -190,7 +248,6 @@
     document.addEventListener("invalid", (e) => syncField(e.target, "invalid"), true);
   }
 
-  // Native Dialog light-dismiss fallback + returnValue reset + flush deferred toasts
   function setupDialog() {
     const dialog = els.detailDialog;
     if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -223,11 +280,10 @@
     for (let i = items.length - 1; i >= 0; i--) {
       const node = items[i];
       node.style.setProperty("--toast-offset", `${offset}px`);
-      offset += (node.offsetHeight || 64) + 8;
+      offset += (node.offsetHeight || 60) + 8;
     }
   }
 
-  // Popover-based persistent toast notifications positioned safely in Top Layer
   function showToast(title, message, tone = "info") {
     if (els.detailDialog && els.detailDialog.open) {
       state.pendingToasts.push({ title, message, tone });
@@ -244,7 +300,7 @@
     textWrap.appendChild(el("p", "toast-title", title));
     textWrap.appendChild(el("p", "toast-msg", message));
 
-    const closeBtn = el("button", "btn btn-secondary btn-sm", "关闭");
+    const closeBtn = el("button", "btn btn-secondary btn-xs", "关闭");
     closeBtn.type = "button";
     closeBtn.setAttribute("aria-label", "关闭通知");
     closeBtn.setAttribute("popovertarget", toast.id);
@@ -291,9 +347,7 @@
 
     repositionToasts();
     if (typeof document.ariaNotify === "function") {
-      try {
-        document.ariaNotify(`${title}: ${message}`);
-      } catch {}
+      try { document.ariaNotify(`${title}: ${message}`); } catch {}
     }
     els.announcer.textContent = `${title}: ${message}`;
 
@@ -305,7 +359,7 @@
           return;
         }
         removeToast(false);
-      }, 6500);
+      }, 6000);
     };
     scheduleAutoDismiss();
   }
@@ -335,7 +389,6 @@
     }
   }
 
-  // Tabs switching
   function switchTab(mode) {
     const isManual = mode === "manual";
     els.tabManual.classList.toggle("is-active", isManual);
@@ -366,18 +419,19 @@
     const val = parseFloat(els.weightVal.value);
     const unit = els.weightUnit.value;
     if (!Number.isFinite(val) || val <= 0) {
-      els.weightHint.textContent = "支持克 (g) 或千克 (kg)，自动换算";
+      els.weightHint.textContent = "≤2000g";
       return;
     }
     if (unit === "g") {
-      els.weightHint.textContent = `当前输入 ${val} 克 = ${(val / 1000).toFixed(4)} kg（对应报价表 E3）`;
+      els.weightHint.textContent = `= ${(val / 1000).toFixed(3)}kg`;
     } else {
-      els.weightHint.textContent = `当前输入 ${val} kg = ${(val * 1000).toFixed(1)} 克`;
+      els.weightHint.textContent = `= ${(val * 1000).toFixed(0)}g`;
     }
   }
 
   async function refreshLiveQuote() {
     updateWeightHint();
+    updateSummaryBadges();
     const cost = parseFloat(els.costCny.value);
     const weight = parseFloat(els.weightVal.value);
     const margin = parseFloat(els.marginPct.value);
@@ -412,7 +466,7 @@
       const rec = data.recommended;
       els.previewQuoteUsd.textContent = `$${Number(rec.quote_usd).toFixed(2)}`;
       els.previewChannel.textContent = `${rec.channel} (${rec.logistics_attr})`;
-      els.previewProfit.textContent = `¥${Number(rec.freight_cny).toFixed(2)} / ¥${Number(rec.profit_cny).toFixed(2)}`;
+      els.previewProfit.textContent = `运费 ¥${Number(rec.freight_cny).toFixed(2)} · 利 ¥${Number(rec.profit_cny).toFixed(2)}`;
 
       const frag = document.createDocumentFragment();
       for (const ch of data.channels) {
@@ -429,13 +483,24 @@
       }
       els.previewChannelsBody.replaceChildren(frag);
     } catch {
-      // Transient network errors handled silently during typing preview
+      // Ignore transient typing preview errors
     }
   }
 
   function scheduleQuotePreview() {
     clearTimeout(state.calcTimer);
     state.calcTimer = setTimeout(refreshLiveQuote, 160);
+  }
+
+  function populateDatalist(dlEl, values) {
+    if (!dlEl || !Array.isArray(values) || values.length === 0) return;
+    const frag = document.createDocumentFragment();
+    for (const v of values) {
+      const opt = document.createElement("option");
+      opt.value = v;
+      frag.appendChild(opt);
+    }
+    dlEl.replaceChildren(frag);
   }
 
   async function loadServerInfoAndConfig() {
@@ -447,8 +512,20 @@
       if (infoRes.ok) {
         const info = await infoRes.json();
         const primaryUrl = info.lan_urls && info.lan_urls.length ? info.lan_urls[0] : window.location.origin;
-        els.macEndpointInfo.textContent = `Mac 局域网地址：${primaryUrl} · 模板：${info.template_name}`;
+        state.primaryLanUrl = primaryUrl;
+        els.macEndpointInfo.textContent = `模板：${info.template_name} · UTF-8 无损同步`;
         els.footerLanUrl.textContent = `Mac Hub: ${primaryUrl}`;
+
+        populateDatalist(els.shippingDatalist, info.shipping_templates);
+        populateDatalist(els.categoryDatalist, info.category_presets);
+
+        const missing = [];
+        if (info.mabang_configured === false) missing.push("MABANG_COLLECT_URL");
+        if (info.ak_configured === false) missing.push("AK_USERNAME / AK_PASSWORD");
+        if (missing.length > 0 && els.configBanner && els.configBannerText) {
+          els.configBannerText.textContent = `Mac 端 .env 尚未配置 ${missing.join("、")}，算价可正常使用，执行真实采集上架前请先补齐配置。`;
+          els.configBanner.hidden = false;
+        }
       }
       if (cfgRes.ok) {
         const cfg = await cfgRes.json();
@@ -466,9 +543,7 @@
         if (Array.isArray(cfg.channels)) {
           for (const sel of [els.channelPref, els.uploadChannelPref]) {
             if (!sel) continue;
-            while (sel.options.length > 4) {
-              sel.remove(4);
-            }
+            while (sel.options.length > 4) sel.remove(4);
             for (const ch of cfg.channels) {
               const opt = el("option", "", `指定线路: ${ch}`);
               opt.value = `线路:${ch}`;
@@ -505,14 +580,18 @@
 
     els.manualForm.querySelectorAll("input, select").forEach((ctrl) => applyNumericCustomValidity(ctrl));
     if (!els.manualForm.checkValidity()) {
-      els.manualForm.reportValidity();
       const firstInvalid = els.manualForm.querySelector(":invalid");
+      if (firstInvalid && els.advancedOptions && els.advancedOptions.contains(firstInvalid)) {
+        els.advancedOptions.open = true;
+      }
+      els.manualForm.reportValidity();
       if (firstInvalid) firstInvalid.focus();
       return;
     }
 
     const mode = els.manualForm.querySelector('input[name="quote_mode"]:checked')?.value || "auto";
     const clientName = els.clientName.value.trim() || "Win-Workstation";
+    persistClientName(clientName);
     const shippingTpl = els.shippingTemplate.value.trim() || "普货 包邮";
     const category = els.akCategory.value.trim() || "自动判断";
     const note = els.taskNote.value.trim();
@@ -544,7 +623,7 @@
 
     els.btnSubmitManual.disabled = true;
     const oldText = els.btnSubmitManual.textContent;
-    els.btnSubmitManual.textContent = "正在同步到 Mac...";
+    els.btnSubmitManual.textContent = "同步中...";
 
     try {
       const endpoint = items.length === 1 ? "/api/tasks" : "/api/tasks/batch";
@@ -566,11 +645,11 @@
 
       const count = items.length === 1 ? 1 : (data.created?.length || items.length);
       const firstId = items.length === 1 ? data.task?.task_id : data.created?.[0]?.task_id;
-      showAlert(els.manualFeedback, "success", `已同步 ${count} 个任务到 Mac 队列（首个编号 ${firstId}），处理完成后将自动回传 AK 链接。`);
+      showAlert(els.manualFeedback, "success", `已加入 Mac 队列 (${count} 条 · ${firstId})`);
       els.sourceUrls.value = "";
       await fetchTasks();
     } catch (err) {
-      showAlert(els.manualFeedback, "error", `连接 Mac 节点失败: ${err.message}`);
+      showAlert(els.manualFeedback, "error", `连接 Mac 失败: ${err.message}`);
     } finally {
       els.btnSubmitManual.disabled = false;
       els.btnSubmitManual.textContent = oldText;
@@ -677,35 +756,35 @@
           urlCell.appendChild(a);
         } else {
           missingUrlCount += 1;
-          urlCell.appendChild(el("span", "sub-meta", "缺少链接（请在上方填入补充采集地址）"));
+          urlCell.appendChild(el("span", "sub-meta", "缺少链接（请在上方补充）"));
         }
         tr.appendChild(urlCell);
 
-        const cwText = it.cost_cny != null && it.weight_g != null ? `¥${it.cost_cny} / ${it.weight_g}g` : "直接报价";
+        const cwText = it.cost_cny != null && it.weight_g != null ? `¥${it.cost_cny}/${it.weight_g}g` : "直接报价";
         tr.appendChild(el("td", "mono", cwText));
         tr.appendChild(el("td", "mono", `$${Number(it.quote_usd).toFixed(2)}`));
-        tr.appendChild(el("td", "", `${it.channel || "-"} (${it.logistics_attr || "-"})`));
+        tr.appendChild(el("td", "", it.channel || "-"));
         frag.appendChild(tr);
       }
       els.uploadPreviewBody.replaceChildren(frag);
       els.uploadPreviewArea.hidden = false;
 
-      const warnSuffix = Array.isArray(data.warnings) && data.warnings.length ? `（提示: ${data.warnings.join("；")}）` : "";
+      const warnSuffix = Array.isArray(data.warnings) && data.warnings.length ? `（${data.warnings.join("；")}）` : "";
       if (missingUrlCount > 0) {
         els.btnSubmitBatch.disabled = true;
-        showAlert(els.uploadFeedback, "info", `已解析 ${state.parsedUploadItems.length} 条报价，但有 ${missingUrlCount} 条缺少采集地址，请补充后重新点击解析。${warnSuffix}`);
+        showAlert(els.uploadFeedback, "info", `已解析 ${state.parsedUploadItems.length} 条，${missingUrlCount} 条缺少链接，请补充后重新解析。${warnSuffix}`);
       } else {
         els.btnSubmitBatch.disabled = state.parsedUploadItems.length === 0;
-        showAlert(els.uploadFeedback, "success", `文件 ${data.filename} 解析成功，共 ${state.parsedUploadItems.length} 条任务可立即同步到 Mac。${warnSuffix}`);
+        showAlert(els.uploadFeedback, "success", `解析成功（${state.parsedUploadItems.length} 条）${warnSuffix}`);
       }
     } catch (err) {
       state.parsedUploadItems = [];
       els.btnSubmitBatch.disabled = true;
       els.uploadPreviewArea.hidden = true;
-      showAlert(els.uploadFeedback, "error", `解析请求失败: ${err.message}`);
+      showAlert(els.uploadFeedback, "error", `解析失败: ${err.message}`);
     } finally {
       els.btnParseFile.disabled = false;
-      els.btnParseFile.textContent = "解析并预览报价";
+      els.btnParseFile.textContent = "解析预览";
     }
   }
 
@@ -714,10 +793,11 @@
     if (!state.parsedUploadItems.length) return;
     els.btnSubmitBatch.disabled = true;
     const oldText = els.btnSubmitBatch.textContent;
-    els.btnSubmitBatch.textContent = "同步提交中...";
+    els.btnSubmitBatch.textContent = "同步中...";
 
     try {
       const clientName = els.uploadClientName.value.trim() || "Win-Workstation";
+      persistClientName(clientName);
       const res = await fetch("/api/tasks/batch", {
         method: "POST",
         headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -751,11 +831,11 @@
         return;
       }
 
-      showAlert(els.uploadFeedback, "success", `已批量同步 ${data.created?.length || 0} 条任务到 Mac 队列！`);
+      showAlert(els.uploadFeedback, "success", `已同步 ${data.created?.length || 0} 条任务到 Mac 队列`);
       state.parsedUploadItems = [];
       els.uploadPreviewArea.hidden = true;
       els.uploadFileInput.value = "";
-      els.dropzoneLabel.textContent = "点击选择文件，或将报价表拖拽至此";
+      els.dropzoneLabel.textContent = "点击选择或拖拽报价表至此";
       await fetchTasks();
     } catch (err) {
       showAlert(els.uploadFeedback, "error", `批量同步失败: ${err.message}`);
@@ -767,46 +847,54 @@
 
   function statusLabel(status) {
     switch (status) {
-      case "QUEUED": return "排队等待";
-      case "PROCESSING": return "Mac 采集中";
-      case "SUCCESS": return "已上架同步";
-      case "FAILED": return "执行异常";
+      case "QUEUED": return "排队中";
+      case "PROCESSING": return "采集中";
+      case "SUCCESS": return "已上架";
+      case "FAILED": return "异常";
       default: return status || "-";
     }
   }
 
+  function shortTime(ts) {
+    if (!ts || typeof ts !== "string") return "";
+    return ts.length >= 16 ? ts.slice(5, 16) : ts;
+  }
+
   function renderTasks() {
     const q = state.filterQuery.trim().toLowerCase();
-    const filtered = q
-      ? state.tasks.filter((t) => {
-          const hay = [
-            t.task_id,
-            t.client_name,
-            t.url,
-            t.main_sku,
-            t.ak_frontend_url,
-            t.status,
-            t.channel,
-            t.note,
-          ]
-            .filter(Boolean)
-            .join(" ")
-            .toLowerCase();
-          return hay.includes(q);
-        })
-      : state.tasks;
+    const sf = state.statusFilter;
+
+    const filtered = state.tasks.filter((t) => {
+      if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING") return false;
+      if (sf === "SUCCESS" && t.status !== "SUCCESS") return false;
+      if (sf === "FAILED" && t.status !== "FAILED") return false;
+      if (!q) return true;
+      const hay = [
+        t.task_id,
+        t.client_name,
+        t.url,
+        t.main_sku,
+        t.ak_frontend_url,
+        t.status,
+        t.channel,
+        t.note,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
 
     const total = state.tasks.length;
-    const queued = state.tasks.filter((t) => t.status === "QUEUED").length;
-    const processing = state.tasks.filter((t) => t.status === "PROCESSING").length;
+    const active = state.tasks.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
     const success = state.tasks.filter((t) => t.status === "SUCCESS").length;
     const failed = state.tasks.filter((t) => t.status === "FAILED").length;
-    els.queueStatsSummary.textContent = `总计 ${total} · 排队 ${queued} · 进行中 ${processing} · 已生成 AK 链接 ${success} · 失败 ${failed}`;
+    els.queueStatsSummary.textContent = `共 ${total} · 进行中 ${active} · 已上架 ${success} · 异常 ${failed}`;
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
-      const td = el("td", "empty-cell", total === 0 ? "暂无任务，请在左侧提交采集地址与报价" : "没有匹配筛选条件的任务");
-      td.colSpan = 7;
+      const td = el("td", "empty-cell", total === 0 ? "暂无任务，在左侧粘贴链接即可开始" : "没有匹配当前筛选条件的任务");
+      td.colSpan = 4;
       tr.appendChild(td);
       els.tasksTbody.replaceChildren(tr);
       return;
@@ -816,101 +904,119 @@
     for (const t of filtered) {
       const tr = document.createElement("tr");
 
-      // Col 1 (row header): task_id + timestamp
-      const th = el("th", "mono");
+      // Col 1: Task ID + Platform + Source URL + Meta
+      const th = el("th");
       th.scope = "row";
-      th.appendChild(document.createTextNode(t.task_id || ""));
-      th.appendChild(el("span", "sub-meta", t.updated_at || ""));
-      tr.appendChild(th);
+      const idLine = el("div", "task-id-line mono");
+      idLine.appendChild(document.createTextNode(t.task_id || ""));
+      idLine.appendChild(el("span", "platform-tag", t.platform || "other"));
+      th.appendChild(idLine);
 
-      // Col 2: URL + client
-      const tdSrc = el("td");
-      tdSrc.dataset.label = "来源 / 终端";
       const safeSrc = safeHttpUrl(t.url);
       if (safeSrc) {
         const a = el("a", "url-truncate", t.url);
         a.href = safeSrc;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        tdSrc.appendChild(a);
+        a.title = t.url;
+        th.appendChild(a);
       } else {
-        tdSrc.appendChild(el("span", "url-truncate", t.url || "-"));
+        th.appendChild(el("span", "url-truncate", t.url || "-"));
       }
-      tdSrc.appendChild(el("span", "sub-meta", `${t.platform || "other"} · ${t.client_name || "-"}`));
-      tr.appendChild(tdSrc);
+      th.appendChild(el("span", "sub-meta", `${t.client_name || "-"} · ${shortTime(t.updated_at)}`));
+      tr.appendChild(th);
 
-      // Col 3: Cost & Weight
-      const tdCW = el("td", "mono");
-      tdCW.dataset.label = "成本与克重";
-      if (t.cost_cny != null && t.weight_g != null) {
-        tdCW.appendChild(document.createTextNode(`¥${Number(t.cost_cny).toFixed(2)}`));
-        tdCW.appendChild(el("span", "sub-meta", `${Number(t.weight_g).toFixed(0)}g (${Number(t.weight_kg || t.weight_g / 1000).toFixed(3)}kg)`));
-      } else {
-        tdCW.appendChild(document.createTextNode("直接报价"));
-        tdCW.appendChild(el("span", "sub-meta", t.country || "巴西"));
-      }
-      tr.appendChild(tdCW);
-
-      // Col 4: Quote & Channel
+      // Col 2: Quote + Cost/Weight + Channel
       const tdQuote = el("td", "mono");
-      tdQuote.dataset.label = "报价 / 渠道";
-      tdQuote.appendChild(document.createTextNode(`$${Number(t.quote_usd).toFixed(2)}`));
-      const chDesc = t.channel ? `${t.channel} (${t.logistics_attr || ""})` : "人工报价";
-      tdQuote.appendChild(el("span", "sub-meta", chDesc));
+      tdQuote.dataset.label = "报价";
+      tdQuote.appendChild(el("div", "quote-cell-price", `$${Number(t.quote_usd).toFixed(2)}`));
+      if (t.cost_cny != null && t.weight_g != null) {
+        tdQuote.appendChild(el("span", "sub-meta", `¥${Number(t.cost_cny).toFixed(0)} · ${Number(t.weight_g).toFixed(0)}g`));
+      } else {
+        tdQuote.appendChild(el("span", "sub-meta", "直接报价"));
+      }
+      if (t.channel) {
+        tdQuote.appendChild(el("span", "sub-meta", t.channel));
+      }
       tr.appendChild(tdQuote);
 
-      // Col 5: Status & Stage
+      // Col 3: Status & Stage / Error
       const tdStatus = el("td");
-      tdStatus.dataset.label = "当前进度";
-      const badge = el("span", `status-badge status-${t.status}`, statusLabel(t.status));
-      tdStatus.appendChild(badge);
-      tdStatus.appendChild(el("span", "sub-meta", t.error ? t.error : (t.stage_message || "")));
+      tdStatus.dataset.label = "状态";
+      tdStatus.appendChild(el("span", `status-badge status-${t.status}`, statusLabel(t.status)));
+      const msgText = t.error ? t.error : (t.stage_message || "");
+      const msgEl = el("span", "sub-meta stage-clamp", msgText);
+      if (msgText) msgEl.title = msgText;
+      tdStatus.appendChild(msgEl);
       tr.appendChild(tdStatus);
 
-      // Col 6: Main SKU + AK URL
+      // Col 4: AK Link + Actions
       const tdAk = el("td");
-      tdAk.dataset.label = "主SKU与AK链接";
+      tdAk.dataset.label = "AK 链接与操作";
       const akBox = el("div", "ak-link-box");
-      akBox.appendChild(el("span", "mono", t.main_sku ? `SKU: ${t.main_sku}` : "等待生成 SKU"));
+      if (t.main_sku) {
+        akBox.appendChild(el("span", "sku-line mono", `SKU: ${t.main_sku}`));
+      }
       const akUrl = safeHttpUrl(t.ak_frontend_url || t.ak_direct_url);
-      const inlineBtns = el("div", "ak-actions-inline");
       if (akUrl) {
         const akAnchor = el("a", "url-truncate", akUrl);
         akAnchor.href = akUrl;
         akAnchor.target = "_blank";
         akAnchor.rel = "noopener noreferrer";
+        akAnchor.title = akUrl;
         akBox.appendChild(akAnchor);
+      }
 
-        const copyBtn = el("button", "btn btn-secondary btn-sm", "复制 AK 链接");
+      const actions = el("div", "ak-actions-inline");
+      if (akUrl) {
+        const copyBtn = el("button", "btn btn-primary btn-xs", "复制 AK 链接");
         copyBtn.type = "button";
         copyBtn.addEventListener("click", () => copyText(akUrl, copyBtn));
-        inlineBtns.appendChild(copyBtn);
+        actions.appendChild(copyBtn);
       }
-      const dlQuote = el("a", "btn btn-secondary btn-sm", "下载报价单");
-      dlQuote.href = `/api/tasks/${encodeURIComponent(t.task_id)}/quote.xlsx`;
-      dlQuote.setAttribute("download", `报价单_${t.task_id}.xlsx`);
-      inlineBtns.appendChild(dlQuote);
-      akBox.appendChild(inlineBtns);
-      tdAk.appendChild(akBox);
-      tr.appendChild(tdAk);
-
-      // Col 7: Actions
-      const tdOps = el("td");
-      tdOps.dataset.label = "操作";
-      const opsWrap = el("div", "ak-actions-inline");
-      const detailBtn = el("button", "btn btn-secondary btn-sm", "明细");
-      detailBtn.type = "button";
-      detailBtn.addEventListener("click", () => openTaskDetail(t));
-      opsWrap.appendChild(detailBtn);
-
       if (t.status === "FAILED") {
-        const retryBtn = el("button", "btn btn-primary btn-sm", "重试");
+        const retryBtn = el("button", "btn btn-primary btn-xs", "重试");
         retryBtn.type = "button";
         retryBtn.addEventListener("click", () => retryTask(t.task_id));
-        opsWrap.appendChild(retryBtn);
+        actions.appendChild(retryBtn);
       }
-      tdOps.appendChild(opsWrap);
-      tr.appendChild(tdOps);
+
+      const detailBtn = el("button", "btn btn-secondary btn-xs", "明细");
+      detailBtn.type = "button";
+      detailBtn.addEventListener("click", () => openTaskDetail(t));
+      actions.appendChild(detailBtn);
+
+      const dlQuote = el("a", "btn btn-secondary btn-xs", "报价单");
+      dlQuote.href = `/api/tasks/${encodeURIComponent(t.task_id)}/quote.xlsx`;
+      dlQuote.setAttribute("download", `报价单_${t.task_id}.xlsx`);
+      actions.appendChild(dlQuote);
+
+      if (t.status !== "PROCESSING") {
+        const delBtn = el("button", "btn btn-danger-ghost btn-xs", "删除");
+        delBtn.type = "button";
+        let confirmTimer = null;
+        delBtn.addEventListener("click", () => {
+          if (delBtn.dataset.armed === "1") {
+            clearTimeout(confirmTimer);
+            deleteTask(t.task_id);
+            return;
+          }
+          delBtn.dataset.armed = "1";
+          delBtn.textContent = "确认删除";
+          delBtn.className = "btn btn-danger-confirm btn-xs";
+          confirmTimer = setTimeout(() => {
+            if (!delBtn.isConnected) return;
+            delBtn.dataset.armed = "0";
+            delBtn.textContent = "删除";
+            delBtn.className = "btn btn-danger-ghost btn-xs";
+          }, 3000);
+        });
+        actions.appendChild(delBtn);
+      }
+
+      akBox.appendChild(actions);
+      tdAk.appendChild(akBox);
+      tr.appendChild(tdAk);
 
       frag.appendChild(tr);
     }
@@ -922,34 +1028,59 @@
     const body = els.detailBody;
     body.replaceChildren();
 
-    const metaList = el("dl");
+    const grid = el("dl", "detail-grid");
     const pairs = [
-      ["提交终端", task.client_name || "-"],
-      ["采集源地址", task.url || "-"],
-      ["英文标题", task.translated_title || "未生成"],
-      ["主 SKU", task.main_sku || "未生成"],
-      ["报价 ($)", `$${Number(task.quote_usd).toFixed(2)}`],
-      ["成本 / 克重", task.cost_cny != null ? `¥${task.cost_cny} / ${task.weight_g}g` : "直接指定报价"],
-      ["选定渠道", task.channel ? `${task.channel} (${task.logistics_attr || ""})` : "-"],
-      ["AK 商品 ID", task.ak_product_id || "-"],
-      ["AK 前台链接", task.ak_frontend_url || task.ak_direct_url || "尚未生成"],
-      ["当前状态", `${statusLabel(task.status)} — ${task.stage_message || ""}`],
+      ["提交终端", task.client_name || "-", false],
+      ["状态", `${statusLabel(task.status)} · ${task.stage_message || ""}`, false],
+      ["报价 ($)", `$${Number(task.quote_usd).toFixed(2)}`, false],
+      ["成本 / 克重", task.cost_cny != null ? `¥${task.cost_cny} / ${task.weight_g}g` : "直接报价", false],
+      ["选定渠道", task.channel ? `${task.channel} (${task.logistics_attr || ""})` : "-", false],
+      ["运费模板 / 分类", `${task.shipping_template || "-"} · ${task.category || "自动判断"}`, false],
+      ["主 SKU", task.main_sku || "未生成", false],
+      ["AK 商品 ID", task.ak_product_id || "-", false],
+      ["采集源地址", task.url || "-", true],
+      ["AK 前台链接", task.ak_frontend_url || task.ak_direct_url || "尚未生成", true],
     ];
-    for (const [k, v] of pairs) {
-      const row = el("div", "field");
-      row.appendChild(el("strong", "", k));
+    if (task.translated_title) {
+      pairs.push(["英文标题", task.translated_title, true]);
+    }
+    if (task.note) {
+      pairs.push(["备注", task.note, true]);
+    }
+    if (task.error) {
+      pairs.push(["异常信息", task.error, true]);
+    }
+
+    for (const [k, v, full] of pairs) {
+      const item = el("div", full ? "detail-item detail-item-full" : "detail-item");
+      item.appendChild(el("dt", "detail-label", k));
+      const dd = el("dd", "detail-val mono");
+      dd.style.margin = "0";
       if ((k === "AK 前台链接" || k === "采集源地址") && safeHttpUrl(v)) {
-        const a = el("a", "mono", v);
+        const a = el("a", "", v);
         a.href = safeHttpUrl(v);
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        row.appendChild(a);
+        dd.appendChild(a);
       } else {
-        row.appendChild(el("span", "mono", v));
+        dd.textContent = String(v);
       }
-      metaList.appendChild(row);
+      item.appendChild(dd);
+      grid.appendChild(item);
     }
-    body.appendChild(metaList);
+    body.appendChild(grid);
+
+    if (task.status === "FAILED") {
+      const shotWrap = el("div", "field");
+      const shotLabel = el("span", "detail-label", "故障现场截图");
+      const img = el("img", "error-shot-img");
+      img.alt = `任务 ${task.task_id} 故障截图`;
+      img.src = `/api/tasks/${encodeURIComponent(task.task_id)}/error-screenshot?t=${Date.now()}`;
+      img.addEventListener("error", () => shotWrap.remove());
+      shotWrap.appendChild(shotLabel);
+      shotWrap.appendChild(img);
+      body.appendChild(shotWrap);
+    }
 
     if (task.cost_cny != null && task.weight_g != null) {
       try {
@@ -968,7 +1099,7 @@
         });
         if (res.ok) {
           const calc = await res.json();
-          body.appendChild(el("h3", "", "全渠道报价对照（《新报价表20230504(3)》）"));
+          body.appendChild(el("p", "detail-label", "全渠道报价对照（《新报价表20230504(3)》）"));
           const wrap = el("div", "mini-table-wrap");
           const tbl = el("table", "mini-table");
           const thead = el("thead");
@@ -1010,9 +1141,30 @@
       if (res.ok) {
         showToast("已重新排队", `任务 ${taskId} 已重新加入 Mac 队列`, "info");
         await fetchTasks();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        showToast("无法重试", d.error || "重试失败", "error");
       }
     } catch (err) {
       showToast("重试请求失败", err.message, "error");
+    }
+  }
+
+  async function deleteTask(taskId) {
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        state.tasks = state.tasks.filter((x) => x.task_id !== taskId);
+        renderTasks();
+        showToast("已删除任务", taskId, "info");
+      } else {
+        const d = await res.json().catch(() => ({}));
+        showToast("删除失败", d.error || "无法删除该任务", "error");
+      }
+    } catch (err) {
+      showToast("删除请求失败", err.message, "error");
     }
   }
 
@@ -1048,28 +1200,33 @@
 
     es.onopen = () => {
       els.ssePill.dataset.state = "connected";
-      els.sseStatusText.textContent = "Mac 节点实时同步中";
+      els.sseStatusText.textContent = "Mac 已连接";
     };
 
     es.onerror = () => {
       els.ssePill.dataset.state = "error";
-      els.sseStatusText.textContent = "等待重连 Mac 节点...";
+      els.sseStatusText.textContent = "重连中...";
     };
 
     es.addEventListener("task_update", (ev) => {
       try {
         const payload = JSON.parse(ev.data);
+        if (payload.event === "deleted" && payload.task?.task_id) {
+          state.tasks = state.tasks.filter((x) => x.task_id !== payload.task.task_id);
+          renderTasks();
+          return;
+        }
         upsertTask(payload.task);
         if (payload.event === "completed" && payload.task) {
           const url = payload.task.ak_frontend_url || payload.task.ak_direct_url || "";
           showToast(
-            `任务 ${payload.task.task_id} 已完成`,
-            `主SKU ${payload.task.main_sku || "-"} · AK链接已同步: ${url}`,
+            `任务 ${payload.task.task_id} 已上架`,
+            `SKU ${payload.task.main_sku || "-"} · ${url}`,
             "success"
           );
         } else if (payload.event === "failed" && payload.task) {
           showToast(
-            `任务 ${payload.task.task_id} 失败`,
+            `任务 ${payload.task.task_id} 异常`,
             payload.task.error || "执行异常",
             "error"
           );
@@ -1092,6 +1249,20 @@
       });
     });
 
+    if (els.toolsPopover) {
+      els.toolsPopover.addEventListener("click", (e) => {
+        if (e.target.closest("a.popover-item")) {
+          hideToolsPopover();
+        }
+      });
+    }
+    if (els.btnCopyLanUrl) {
+      els.btnCopyLanUrl.addEventListener("click", () => {
+        hideToolsPopover();
+        copyText(state.primaryLanUrl);
+      });
+    }
+
     if (els.btnDownloadPreviewXlsx) {
       els.btnDownloadPreviewXlsx.addEventListener("click", downloadPreviewXlsx);
     }
@@ -1113,6 +1284,21 @@
       inputEl.addEventListener("change", scheduleQuotePreview);
     });
 
+    [
+      els.shippingTemplate,
+      els.akCategory,
+      els.marginPct,
+      els.uploadShippingTemplate,
+      els.uploadCategory,
+    ].forEach((elItem) => {
+      if (!elItem) return;
+      elItem.addEventListener("input", updateSummaryBadges);
+      elItem.addEventListener("change", updateSummaryBadges);
+    });
+
+    els.clientName.addEventListener("change", () => persistClientName(els.clientName.value));
+    els.uploadClientName.addEventListener("change", () => persistClientName(els.uploadClientName.value));
+
     els.manualForm.addEventListener("submit", handleManualSubmit);
     els.btnParseFile.addEventListener("click", parseSelectedFile);
     els.uploadForm.addEventListener("submit", handleBatchUploadSubmit);
@@ -1124,10 +1310,10 @@
       els.uploadPreviewArea.hidden = true;
       clearAlert(els.uploadFeedback);
       if (f) {
-        els.dropzoneLabel.textContent = `已选择文件: ${f.name} (${Math.round(f.size / 1024)} KB)`;
+        els.dropzoneLabel.textContent = `已选: ${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
         els.uploadFileInput.setCustomValidity("");
       } else {
-        els.dropzoneLabel.textContent = "点击选择文件，或将报价表拖拽至此";
+        els.dropzoneLabel.textContent = "点击选择或拖拽报价表至此";
       }
     });
 
@@ -1150,6 +1336,14 @@
       }
     });
 
+    els.statusFilterBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.statusFilter = btn.dataset.status || "ALL";
+        els.statusFilterBtns.forEach((b) => b.classList.toggle("is-active", b === btn));
+        renderTasks();
+      });
+    });
+
     els.filterForm.addEventListener("submit", (e) => e.preventDefault());
     els.searchInput.addEventListener("input", () => {
       state.filterQuery = els.searchInput.value;
@@ -1163,10 +1357,12 @@
   }
 
   async function init() {
+    restoreSavedClientName();
     setupValidationSync();
     setupDialog();
     bindEvents();
     updateQuoteModeVisibility();
+    updateSummaryBadges();
     await loadServerInfoAndConfig();
     await refreshLiveQuote();
     await fetchTasks();
