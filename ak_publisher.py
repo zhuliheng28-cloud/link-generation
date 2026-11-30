@@ -32,10 +32,16 @@ def _clean_locks(session_dir: str) -> None:
                 pass
 
 
-async def _find_matching_row(container, main_sku: str, keywords: list):
-    """Locate product row in Arco table using main_sku first, then title keywords (safe against quotes)."""
+async def _find_matching_row(container, main_sku: str, keywords: list, product_id: Optional[str] = None):
+    """Locate product row in Arco table using product_id first, then main_sku, then title keywords."""
     rows = container.locator(".arco-table-tr")
-    for kw in ([main_sku] if main_sku else []) + keywords:
+    probes = []
+    if product_id:
+        probes.append(str(product_id).strip())
+    if main_sku:
+        probes.append(main_sku)
+    probes.extend(keywords or [])
+    for kw in probes:
         kw_clean = (kw or "").strip()
         if not kw_clean:
             continue
@@ -43,6 +49,144 @@ async def _find_matching_row(container, main_sku: str, keywords: list):
         if await loc.count() > 0:
             return loc
     return None
+
+
+async def _wait_table_loaded(page, timeout_ms: int = 18000) -> None:
+    """Wait for Arco table loading spinner (.arco-spin-loading) to finish on slow/VPN networks."""
+    spinner = page.locator(".arco-table .arco-spin-loading, .arco-spin-loading")
+    try:
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000.0
+        while await spinner.count() > 0:
+            remaining = max(500, int((deadline - asyncio.get_running_loop().time()) * 1000))
+            await spinner.first.wait_for(state="detached", timeout=remaining)
+    except Exception:
+        pass
+    await asyncio.sleep(1.2)
+
+
+async def _click_ak_reset_or_clear(page) -> None:
+    """Click AK '重置' button (or clear filter inputs) and wait for table reload."""
+    reset_btn = page.locator('button:has-text("重置"), .arco-btn:has-text("重置")').first
+    if await reset_btn.count() > 0:
+        try:
+            await reset_btn.click()
+            await _wait_table_loaded(page)
+            return
+        except Exception:
+            pass
+    for ph in ("请输入商品ID", "请输入商品名称"):
+        inp = page.locator(f'input[placeholder="{ph}"]').first
+        if await inp.count() > 0:
+            try:
+                await inp.fill("")
+            except Exception:
+                pass
+    query_btn = page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first
+    if await query_btn.count() > 0:
+        try:
+            await query_btn.click()
+            await _wait_table_loaded(page)
+        except Exception:
+            pass
+
+
+async def _switch_ak_tab(page, tab_name: str, query_marker: str) -> None:
+    """Switch AK product-management tab and wait for backend query + spinner to settle."""
+    tab_loc = page.locator(f'.arco-tabs-tab:has-text("{tab_name}")').first
+    try:
+        async with page.expect_response(
+            lambda r: "products/query" in r.url and query_marker in r.url,
+            timeout=18000,
+        ):
+            await tab_loc.click()
+    except Exception:
+        try:
+            await tab_loc.click()
+        except Exception:
+            pass
+    await _wait_table_loaded(page)
+
+
+async def _find_in_ak_tab_with_retries(
+    page,
+    tab_name: str,
+    query_marker: str,
+    main_sku: str,
+    keywords: list,
+    product_id: Optional[str] = None,
+    max_rounds: int = 3,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+):
+    """Find a product row in an AK tab robustly across VPN latency, Arco tab lag, and stale lists."""
+    for round_idx in range(max_rounds):
+        if round_idx > 0:
+            await _notify(on_progress, "AK_RETRY", f"【{tab_name}】未立即刷出商品，第 {round_idx + 1} 次刷新页面重试...")
+            await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
+            await asyncio.sleep(4)
+
+        await _switch_ak_tab(page, tab_name, query_marker)
+        main_table = page.locator(".arco-table:visible").first
+
+        # Strategy 1: Direct check on default page 1 (newest items usually sit at the top)
+        row = await _find_matching_row(main_table, main_sku, keywords, product_id=product_id)
+        if row is not None:
+            return row
+
+        query_btn = page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first
+
+        # Strategy 2: Exact search by product_id (most reliable when already known)
+        id_input = page.locator('input[placeholder="请输入商品ID"]').first
+        if product_id and await id_input.count() > 0:
+            await _click_ak_reset_or_clear(page)
+            await id_input.fill(str(product_id))
+            await query_btn.click()
+            await _wait_table_loaded(page)
+            row = await _find_matching_row(main_table, main_sku, keywords, product_id=product_id)
+            if row is not None:
+                return row
+
+        # Strategy 3: Search by English title prefix
+        name_input = page.locator('input[placeholder="请输入商品名称"]').first
+        if keywords and await name_input.count() > 0:
+            await _click_ak_reset_or_clear(page)
+            await name_input.fill(keywords[0][:18])
+            await query_btn.click()
+            await _wait_table_loaded(page)
+            row = await _find_matching_row(main_table, main_sku, keywords, product_id=product_id)
+            if row is not None:
+                return row
+
+        # Strategy 4: Reset filters to refresh full list
+        await _click_ak_reset_or_clear(page)
+        row = await _find_matching_row(main_table, main_sku, keywords, product_id=product_id)
+        if row is not None:
+            return row
+
+        if round_idx + 1 < max_rounds:
+            await asyncio.sleep(3)
+    return None
+
+
+async def _click_publish_and_confirm(page, caiji_row, on_progress=None) -> None:
+    """Click '上架' on a 采集商品 row and reliably handle modal/popconfirm + slow API response."""
+    publish_btn = caiji_row.locator('a:has-text("上架"), button:has-text("上架")').first
+    await publish_btn.scroll_into_view_if_needed()
+    await publish_btn.click()
+
+    # Wait up to 6s for Arco modal or popconfirm confirmation dialog
+    confirm_container = page.locator(".arco-modal:visible, .arco-popconfirm:visible").first
+    try:
+        await confirm_container.wait_for(state="visible", timeout=6000)
+        ok_b = confirm_container.locator('button:has-text("确定"), button:has-text("确认"), .arco-btn-primary').last
+        if await ok_b.count() > 0:
+            await ok_b.click()
+            await _notify(on_progress, "AK_PUBLISH", "已点击【上架】确认弹窗，等待 AK 后台完成状态切换...")
+    except Exception:
+        # Some AK builds publish directly without a modal
+        pass
+
+    await asyncio.sleep(4)
+    await _wait_table_loaded(page)
 
 
 AK_SHIPPING_TEMPLATES = [
@@ -464,34 +608,16 @@ async def execute_ak_pipeline(
             # 步骤 3: 采集商品列表定位与进入编辑
             # -------------------------------------------------------------
             await _notify(on_progress, "AK_EDIT", "切换至【采集商品】并检索目标商品...")
-            try:
-                async with page.expect_response(lambda r: "products/query" in r.url and "type=1" in r.url, timeout=10000):
-                    await page.locator('.arco-tabs-tab:has-text("采集商品")').click()
-            except Exception:
-                await page.locator('.arco-tabs-tab:has-text("采集商品")').click()
-            await asyncio.sleep(2)
-
-            name_input = page.locator('input[placeholder="请输入商品名称"]').first
-            main_table = page.locator(".arco-table:visible").first
-            if search_query and await name_input.count() > 0:
-                await name_input.fill(keywords[0][:18] if keywords else search_query)
-                query_btn = page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first
-                await query_btn.click()
-                await asyncio.sleep(2)
-
-            caiji_row = await _find_matching_row(main_table, main_sku, keywords)
-            if caiji_row is None and main_sku and await name_input.count() > 0:
-                await name_input.fill(main_sku)
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(2)
-                caiji_row = await _find_matching_row(main_table, main_sku, keywords)
-            if caiji_row is None and search_query:
-                # Clear search filter and search in full list
-                if await name_input.count() > 0:
-                    await name_input.fill("")
-                    await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                    await asyncio.sleep(2)
-                caiji_row = await _find_matching_row(main_table, main_sku, keywords)
+            caiji_row = await _find_in_ak_tab_with_retries(
+                page,
+                tab_name="采集商品",
+                query_marker="type=1",
+                main_sku=main_sku,
+                keywords=keywords,
+                product_id=None,
+                max_rounds=3,
+                on_progress=on_progress,
+            )
 
             if caiji_row is None:
                 raise RuntimeError(f"未在 AK【采集商品】列表中找到待编辑商品 (SKU={main_sku}, Title={title_clean[:30]})，请检查产品库同步是否成功")
@@ -563,76 +689,70 @@ async def execute_ak_pipeline(
             await asyncio.sleep(5)
 
             # 导航回商品管理
-            await page.goto("https://ht-web.akdropshipping.com/product/product-management", wait_until="domcontentloaded", timeout=60000)
+            await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=60000)
             await asyncio.sleep(4)
 
             # 3.4 采集列表点击【上架】
             await _notify(on_progress, "AK_PUBLISH", "正在执行【上架】操作...")
-            try:
-                async with page.expect_response(lambda r: "products/query" in r.url and "type=1" in r.url, timeout=10000):
-                    await page.locator('.arco-tabs-tab:has-text("采集商品")').click()
-            except Exception:
-                await page.locator('.arco-tabs-tab:has-text("采集商品")').click()
-            await asyncio.sleep(2)
-
-            name_input = page.locator('input[placeholder="请输入商品名称"]').first
-            if keywords and await name_input.count() > 0:
-                await name_input.fill(keywords[0][:18])
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(2)
-
-            caiji_row = await _find_matching_row(main_table, main_sku, keywords)
-            if caiji_row is None and main_sku and await name_input.count() > 0:
-                await name_input.fill(main_sku)
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(2)
-                caiji_row = await _find_matching_row(main_table, main_sku, keywords)
-            if caiji_row is None and await name_input.count() > 0:
-                await name_input.fill("")
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(2)
-                caiji_row = await _find_matching_row(main_table, main_sku, keywords)
+            caiji_row = await _find_in_ak_tab_with_retries(
+                page,
+                tab_name="采集商品",
+                query_marker="type=1",
+                main_sku=main_sku,
+                keywords=keywords,
+                product_id=product_id,
+                max_rounds=3,
+                on_progress=on_progress,
+            )
 
             if caiji_row is None:
-                raise RuntimeError(f"编辑报价后未在 AK【采集商品】列表中找到待上架商品 (SKU={main_sku})")
+                raise RuntimeError(f"编辑报价后未在 AK【采集商品】列表中找到待上架商品 (ID={product_id}, SKU={main_sku})")
 
-            publish_btn = caiji_row.locator('a:has-text("上架")').first
-            await publish_btn.click()
-            await asyncio.sleep(2)
-
-            confirm_modal = page.locator(".arco-modal:visible").first
-            if await confirm_modal.count() > 0 and await confirm_modal.is_visible():
-                ok_b = confirm_modal.locator('button:has-text("确定"), .arco-btn:has-text("确定")').first
-                if await ok_b.count() > 0:
-                    await ok_b.click()
-                    await asyncio.sleep(3)
+            await _click_publish_and_confirm(page, caiji_row, on_progress=on_progress)
 
             # -------------------------------------------------------------
             # 步骤 4: 上架商品中核验并获取真实前台落地页链接
             # -------------------------------------------------------------
             await _notify(on_progress, "AK_VERIFY", "切换至【上架商品】提取前台商品链接...")
-            try:
-                async with page.expect_response(lambda r: "products/query" in r.url and "status=2" in r.url, timeout=10000):
-                    await page.locator('.arco-tabs-tab:has-text("上架商品")').click()
-            except Exception:
-                await page.locator('.arco-tabs-tab:has-text("上架商品")').click()
-            await asyncio.sleep(2)
+            online_row = await _find_in_ak_tab_with_retries(
+                page,
+                tab_name="上架商品",
+                query_marker="status=2",
+                main_sku=main_sku,
+                keywords=keywords,
+                product_id=product_id,
+                max_rounds=2,
+                on_progress=on_progress,
+            )
 
-            name_input = page.locator('input[placeholder="请输入商品名称"]').first
-            if keywords and await name_input.count() > 0:
-                await name_input.fill(keywords[0][:18])
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(3)
-
-            online_row = await _find_matching_row(main_table, main_sku, keywords)
-            if online_row is None and await name_input.count() > 0:
-                await name_input.fill("")
-                await page.locator('button:has-text("查询"), .arco-btn:has-text("查询")').first.click()
-                await asyncio.sleep(3)
-                online_row = await _find_matching_row(main_table, main_sku, keywords)
+            # 若因 VPN 卡顿导致首次【上架】未生效（商品仍停留在【采集商品】），自动补点一次【上架】再核验
+            if online_row is None:
+                await _notify(on_progress, "AK_RETRY", "【上架商品】暂未查到，检查【采集商品】是否需要补点上架...")
+                still_in_caiji = await _find_in_ak_tab_with_retries(
+                    page,
+                    tab_name="采集商品",
+                    query_marker="type=1",
+                    main_sku=main_sku,
+                    keywords=keywords,
+                    product_id=product_id,
+                    max_rounds=1,
+                    on_progress=on_progress,
+                )
+                if still_in_caiji is not None:
+                    await _click_publish_and_confirm(page, still_in_caiji, on_progress=on_progress)
+                online_row = await _find_in_ak_tab_with_retries(
+                    page,
+                    tab_name="上架商品",
+                    query_marker="status=2",
+                    main_sku=main_sku,
+                    keywords=keywords,
+                    product_id=product_id,
+                    max_rounds=2,
+                    on_progress=on_progress,
+                )
 
             if online_row is None:
-                raise RuntimeError(f"未在【上架商品】中找到已上架商品 (SKU={main_sku}, Title={title_clean[:30]})")
+                raise RuntimeError(f"未在【上架商品】中找到已上架商品 (ID={product_id}, SKU={main_sku}, Title={title_clean[:30]})")
 
             await online_row.wait_for(state="visible", timeout=15000)
             row_text_online = await online_row.inner_text()
@@ -671,7 +791,7 @@ async def execute_ak_pipeline(
                 try:
                     err_shot = os.path.join(SCREENSHOTS_DIR, f"error_{task_id}.png")
                     if ctx.pages:
-                        await ctx.pages[-1].screenshot(path=err_shot, timeout=5000)
+                        await ctx.pages[-1].screenshot(path=err_shot, timeout=15000)
                 except Exception:
                     pass
             raise
