@@ -302,6 +302,7 @@ def _select_matched_product(
     Prefer newly created product items (pid not in seen_ids_before_submit) matching offer_id/target_url.
     Only fall back to pre-existing items matching offer_id/target_url when allow_existing=True.
     """
+    # 1. Exact/offer match among newly created items
     for _key, item in list(captured_products.items()):
         pid = str(item.get("id") or "")
         g_url = str(item.get("gatherUrl") or "")
@@ -309,6 +310,14 @@ def _select_matched_product(
         if pid and pid not in seen_ids_before_submit:
             if (offer_id and (offer_id in g_url or item_offer == offer_id)) or not offer_id or g_url == target_url:
                 return item
+
+    # 2. If Mabang omits gatherUrl/offerId in product/list response, still match any brand-new product created after submit
+    for _key, item in list(captured_products.items()):
+        pid = str(item.get("id") or "")
+        g_url = str(item.get("gatherUrl") or "")
+        item_offer = str(item.get("offerId") or "")
+        if pid and pid not in seen_ids_before_submit and not g_url and not item_offer:
+            return item
 
     if not allow_existing:
         return None
@@ -450,7 +459,7 @@ async def execute_mabang_pipeline(
                     cand_ta = target_frame.locator(
                         'textarea[placeholder*="批量采集商品链接"], textarea[placeholder*="请填写在线商品链接"], textarea'
                     ).first
-                    await cand_ta.wait_for(state="visible", timeout=20000)
+                    await cand_ta.wait_for(state="visible", timeout=35000)
                     textarea = cand_ta
                     break
                 except Exception as exc:
@@ -458,8 +467,8 @@ async def execute_mabang_pipeline(
                     if "登录" in str(exc):
                         raise
                     if nav_try == 0:
-                        await _notify(on_progress, "MABANG_OPEN", "马帮页面加载超时，正在自动重试一次...")
-                        await asyncio.sleep(2)
+                        await _notify(on_progress, "MABANG_OPEN", "马帮页面加载较慢，正在自动重试一次...")
+                        await asyncio.sleep(3)
             else:
                 raise last_nav_err  # type: ignore[misc]
 
@@ -532,11 +541,40 @@ async def execute_mabang_pipeline(
                         return True
                 return False
 
+            async def _reset_and_refresh_mabang_list():
+                """Click '重置筛选条件' to refresh the full 待刊登 table without locking a stale keyword filter."""
+                reset_btn = target_frame.locator(
+                    'button:has-text("重置筛选条件"), a:has-text("重置筛选条件"), span:has-text("重置筛选条件")'
+                ).first
+                if await reset_btn.count() > 0:
+                    try:
+                        await reset_btn.click()
+                        return
+                    except Exception:
+                        pass
+                # Fallback: clear keyword box and click search icon or press Enter
+                search_input = target_frame.locator(
+                    'input[placeholder*="sku、标题、采集链接"], input[placeholder*="商品关键词"], input[placeholder*="关键词"], input[placeholder*="搜索"]'
+                ).first
+                if await search_input.count() > 0:
+                    try:
+                        await search_input.fill("")
+                        await search_input.press("Enter")
+                        return
+                    except Exception:
+                        pass
+                icon_btn = target_frame.locator('button:has(.el-icon-search), .el-input-group__append button').first
+                if await icon_btn.count() > 0:
+                    try:
+                        await icon_btn.click()
+                    except Exception:
+                        pass
+
             async def _search_mabang_filter(keyword: str):
                 if not keyword:
                     return
                 search_input = target_frame.locator(
-                    'input[placeholder*="sku、标题、采集链接"], input[placeholder*="关键词"], input[placeholder*="搜索"]'
+                    'input[placeholder*="sku、标题、采集链接"], input[placeholder*="商品关键词"], input[placeholder*="关键词"], input[placeholder*="搜索"]'
                 ).first
                 if await search_input.count() > 0:
                     try:
@@ -544,35 +582,34 @@ async def execute_mabang_pipeline(
                         await search_input.press("Enter")
                     except Exception:
                         pass
-                query_btn = target_frame.locator('button:has-text("查询"), button:has-text("搜索")').first
-                if await query_btn.count() > 0:
+                icon_btn = target_frame.locator('button:has(.el-icon-search), .el-input-group__append button, button:has-text("查询"), button:has-text("搜索")').first
+                if await icon_btn.count() > 0:
                     try:
-                        await query_btn.click()
+                        await icon_btn.click()
                     except Exception:
                         pass
 
-            for attempt in range(12):
+            for attempt in range(18):
                 await _check_mabang_alerts(target_frame, page, context=context)
-                if await _try_match_row(allow_existing=(attempt >= 6)):
+                if await _try_match_row(allow_existing=(attempt >= 10)):
                     break
 
                 await asyncio.sleep(3)
-                if attempt in (1, 3, 6, 9):
-                    refresh_btn = target_frame.locator('button:has-text("查询"), button:has-text("刷新")').first
-                    if await refresh_btn.count() > 0:
-                        try:
-                            await refresh_btn.click()
-                        except Exception:
-                            pass
-                if attempt in (4, 8):
-                    await _search_mabang_filter(target_sku or offer_id or target_url)
+                # Refresh full list via '重置筛选条件' every 2 rounds (never lock offer_id in keyword box!)
+                if attempt in (1, 3, 5, 7, 9, 11, 13, 15):
+                    await _reset_and_refresh_mabang_list()
 
             if not target_row:
-                # Final explicit filter search by offer_id / SKU before timing out
-                await _search_mabang_filter(target_sku or offer_id or target_url)
-                await asyncio.sleep(2.5)
-                await _check_mabang_alerts(target_frame, page, context=context)
-                await _try_match_row(allow_existing=True)
+                # Try explicit filter search once, then immediately restore full list if not found
+                if target_sku or offer_id:
+                    await _search_mabang_filter(target_sku or offer_id)
+                    await asyncio.sleep(2.5)
+                    await _check_mabang_alerts(target_frame, page, context=context)
+                    await _try_match_row(allow_existing=True)
+                if not target_row:
+                    await _reset_and_refresh_mabang_list()
+                    await asyncio.sleep(2.5)
+                    await _try_match_row(allow_existing=True)
 
             if not target_row:
                 body_rows = all_rows
@@ -794,7 +831,7 @@ async def execute_mabang_pipeline(
                 try:
                     err_shot = os.path.join(SCREENSHOTS_DIR, f"error_{task_id}.png")
                     if context.pages:
-                        await context.pages[-1].screenshot(path=err_shot, timeout=5000)
+                        await context.pages[-1].screenshot(path=err_shot, timeout=15000)
                 except Exception:
                     pass
             raise
