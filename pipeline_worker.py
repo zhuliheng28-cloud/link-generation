@@ -343,6 +343,20 @@ async def _notify(on_progress: Optional[Callable[[str, str], Awaitable[None]]], 
             pass
 
 
+async def _wait_mabang_idle(frame, timeout_ms: int = 15000, settle_s: float = 1.5) -> None:
+    """Wait for ElementUI loading masks/spinners to disappear plus a calm settle pause."""
+    mask = frame.locator(".el-loading-mask:visible, .el-loading-spinner:visible")
+    try:
+        deadline = asyncio.get_running_loop().time() + timeout_ms / 1000.0
+        while await mask.count() > 0:
+            remaining = max(500, int((deadline - asyncio.get_running_loop().time()) * 1000))
+            await mask.first.wait_for(state="hidden", timeout=remaining)
+    except Exception:
+        pass
+    if settle_s > 0:
+        await asyncio.sleep(settle_s)
+
+
 async def _launch_browser_context(p, user_data_dir: str, headless: bool):
     return await launch_persistent_browser(p, user_data_dir, headless)
 
@@ -460,6 +474,8 @@ async def execute_mabang_pipeline(
                         'textarea[placeholder*="批量采集商品链接"], textarea[placeholder*="请填写在线商品链接"], textarea'
                     ).first
                     await cand_ta.wait_for(state="visible", timeout=35000)
+                    collect_btn_ready = target_frame.locator('button:has-text("开始采集")').first
+                    await collect_btn_ready.wait_for(state="visible", timeout=20000)
                     textarea = cand_ta
                     break
                 except Exception as exc:
@@ -472,24 +488,33 @@ async def execute_mabang_pipeline(
             else:
                 raise last_nav_err  # type: ignore[misc]
 
-            # 等待初始列表加载完再标记 after_submit，确保 seen_ids_before_submit 完整记录旧商品
+            # 等待马帮页面、遮罩与初始列表彻底加载完成再输入链接（不抢跑）
+            await _notify(on_progress, "MABANG_OPEN", "等待马帮采集页面完全加载就绪...")
+            await _wait_mabang_idle(target_frame, timeout_ms=20000, settle_s=1.5)
             try:
                 await target_frame.locator(".el-table__body-wrapper .el-table__row, .el-table__empty-text").first.wait_for(
-                    state="visible", timeout=8000
+                    state="visible", timeout=15000
                 )
             except Exception:
                 pass
-            await asyncio.sleep(0.5)
+            await _wait_mabang_idle(target_frame, timeout_ms=10000, settle_s=2.5)
 
             # ---------------------------------------------------------
-            # 步骤 1: 提交采集链接
+            # 步骤 1: 提交采集链接（先稳步填入并确认，再点开始采集）
             # ---------------------------------------------------------
-            await _notify(on_progress, "MABANG_COLLECT", f"提交采集链接: {target_url}")
+            await _notify(on_progress, "MABANG_COLLECT", f"填入采集链接并准备开始采集: {target_url}")
+            await textarea.click()
+            await asyncio.sleep(0.6)
+            await textarea.fill("")
+            await asyncio.sleep(0.4)
             await textarea.fill(target_url)
+            await asyncio.sleep(1.5)
 
             after_submit = True
             collect_btn = target_frame.locator('button:has-text("开始采集")').first
+            await collect_btn.wait_for(state="visible", timeout=10000)
             await collect_btn.click()
+            await asyncio.sleep(2)
 
             for _ in range(8):
                 alert_res = await _check_mabang_alerts(target_frame, page, context=context)
@@ -643,19 +668,20 @@ async def execute_mabang_pipeline(
             if not detail_frame:
                 raise RuntimeError("无法打开商品详情 productDetail iframe")
 
-            await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=25000)
-            await asyncio.sleep(2)
+            await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=30000)
+            await _wait_mabang_idle(detail_frame, timeout_ms=20000, settle_s=2.5)
 
             # ---------------------------------------------------------
             # 步骤 4: 标题翻译 (英语)
             # ---------------------------------------------------------
             en_tab = detail_frame.locator('.el-tabs__item:has-text("英语")').first
             await en_tab.click()
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
 
             trans_btn = detail_frame.locator('button:has-text("标题翻译")').first
             await trans_btn.click()
-            await asyncio.sleep(4)
+            await asyncio.sleep(2)
+            await _wait_mabang_idle(detail_frame, timeout_ms=20000, settle_s=3.5)
 
             title_input = detail_frame.locator('.el-form-item:has(label:has-text("产品标题")) input').first
             await title_input.click()
@@ -663,6 +689,7 @@ async def execute_mabang_pipeline(
             await title_input.press("Space")
             await title_input.press("Backspace")
             await title_input.press("Tab")
+            await asyncio.sleep(1)
             translated_title = (await title_input.input_value()).strip()
 
             # ---------------------------------------------------------
@@ -675,6 +702,7 @@ async def execute_mabang_pipeline(
             await sku_input.fill("")
             await sku_input.fill(main_sku)
             await sku_input.press("Tab")
+            await asyncio.sleep(1.5)
             await _notify(on_progress, "MABANG_VARIANTS", f"主SKU已设为 {main_sku}，正在清洗多属性为纯英文...")
 
             # ---------------------------------------------------------
@@ -683,9 +711,9 @@ async def execute_mabang_pipeline(
             multi_nav = detail_frame.locator('text="多属性信息"').first
             variant_col_indices = []
             try:
-                await multi_nav.wait_for(state="visible", timeout=5000)
+                await multi_nav.wait_for(state="visible", timeout=8000)
                 await multi_nav.click()
-                await asyncio.sleep(2)
+                await asyncio.sleep(2.5)
                 variant_col_indices = await detail_frame.evaluate(
                     """() => {
                         const ths = Array.from(document.querySelectorAll('.el-table__header th'));
@@ -742,7 +770,7 @@ async def execute_mabang_pipeline(
 
                 confirm_btn = dialog.locator('button:has-text("确 定"), button:has-text("确定")').last
                 await confirm_btn.click()
-                await asyncio.sleep(3)
+                await _wait_mabang_idle(detail_frame, timeout_ms=15000, settle_s=2.5)
 
             # ---------------------------------------------------------
             # 步骤 7: 三项一键生成
@@ -753,20 +781,20 @@ async def execute_mabang_pipeline(
                 if await btn.count() == 0:
                     return
                 await btn.click()
-                await asyncio.sleep(2)
+                await asyncio.sleep(2.5)
                 for container in (detail_frame, edit_page):
                     confirm_box = container.locator('.el-message-box, .el-dialog:not([style*="display: none"])')
                     if await confirm_box.count() > 0:
                         ok_btn = confirm_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
                         if await ok_btn.count() > 0 and await ok_btn.first.is_visible():
                             await ok_btn.first.click()
-                            await asyncio.sleep(2)
+                            await _wait_mabang_idle(detail_frame, timeout_ms=15000, settle_s=2.0)
                             break
 
             await click_and_confirm("sku编号")
             await click_and_confirm("中文标题")
             await click_and_confirm("英文标题")
-            await asyncio.sleep(2)
+            await asyncio.sleep(2.5)
 
             # ---------------------------------------------------------
             # 步骤 8: 保存产品与确认弹窗
@@ -774,10 +802,11 @@ async def execute_mabang_pipeline(
             await _notify(on_progress, "MABANG_SAVE", "正在保存产品并准备推送到马帮产品库...")
             save_btn = detail_frame.locator('button:has-text("保存产品")').first
             await save_btn.scroll_into_view_if_needed()
+            await asyncio.sleep(1)
             await save_btn.click()
-            await asyncio.sleep(2)
+            await asyncio.sleep(2.5)
 
-            for _ in range(5):
+            for _ in range(6):
                 confirmed = False
                 for container in (detail_frame, edit_page):
                     confirm_box = container.locator(".el-message-box")
@@ -785,12 +814,12 @@ async def execute_mabang_pipeline(
                         ok_b = confirm_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
                         if await ok_b.count() > 0:
                             await ok_b.first.click()
-                            await asyncio.sleep(2)
+                            await _wait_mabang_idle(detail_frame, timeout_ms=20000, settle_s=3.0)
                             confirmed = True
                             break
                 if confirmed:
                     break
-                await asyncio.sleep(1)
+                await asyncio.sleep(1.5)
 
             messages = await detail_frame.evaluate(
                 """() => Array.from(document.querySelectorAll('.el-message, .el-notification, .el-message-box__message'))
@@ -802,25 +831,25 @@ async def execute_mabang_pipeline(
             # 步骤 9: 关闭编辑页并返回点击【开发完成】
             # ---------------------------------------------------------
             await edit_page.close()
-            await asyncio.sleep(2)
+            await _wait_mabang_idle(target_frame, timeout_ms=15000, settle_s=3.0)
 
             target_dev_row = all_rows.filter(has_text=main_sku).first
             if await target_dev_row.count() == 0 and target_sku:
                 target_dev_row = all_rows.filter(has_text=target_sku).first
             if await target_dev_row.count() == 0 and offer_id:
                 target_dev_row = all_rows.filter(has_text=offer_id).first
-            await target_dev_row.wait_for(state="visible", timeout=15000)
+            await target_dev_row.wait_for(state="visible", timeout=20000)
 
             dev_btn = target_dev_row.locator('button:has-text("开发完成")').first
             await dev_btn.click()
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
 
             dev_box = target_frame.locator('.el-message-box__wrapper:not([style*="display: none"]), .el-message-box')
             if await dev_box.count() > 0:
                 ok_b = dev_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
                 if await ok_b.count() > 0:
                     await ok_b.first.click()
-                    await asyncio.sleep(3)
+                    await _wait_mabang_idle(target_frame, timeout_ms=20000, settle_s=4.0)
 
             dev_msgs = await target_frame.evaluate(
                 """() => Array.from(document.querySelectorAll('.el-message, .el-notification'))

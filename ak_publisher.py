@@ -408,18 +408,18 @@ async def _select_category_option(page, cat_item, cat_name: str) -> str:
     opt_locator = page.locator(".arco-select-option:visible, .arco-cascader-option:visible")
     for term in candidates:
         await cat_item.click()
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.5)
         await cat_item.fill("")
         await cat_item.fill(term)
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(1.0)
         try:
-            await opt_locator.first.wait_for(state="visible", timeout=2500)
+            await opt_locator.first.wait_for(state="visible", timeout=4000)
         except Exception:
             continue
         picked = await _pick_best_visible_category_option(opt_locator, term)
         if picked is not None:
             await picked.click()
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
             return term
     # Last-resort fallback: if any visible option remains after trying all candidate terms
     if await opt_locator.count() > 0:
@@ -551,7 +551,8 @@ async def execute_ak_pipeline(
             # -------------------------------------------------------------
             await _notify(on_progress, "AK_LOGIN", "正在打开 AK Dropshipping 后台...")
             await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
-            await asyncio.sleep(4)
+            await asyncio.sleep(5)
+            await _wait_table_loaded(page)
 
             if "login" in page.url or await page.locator('input[placeholder*="用户名"]').count() > 0:
                 load_local_env()
@@ -562,41 +563,46 @@ async def execute_ak_pipeline(
                 await _notify(on_progress, "AK_LOGIN", "执行 AK 后台登录...")
                 await page.locator('input[placeholder*="用户名"]').fill(ak_user)
                 await page.locator('input[placeholder*="密码"]').fill(ak_pass)
+                await asyncio.sleep(0.8)
                 await page.locator('button:has-text("登录")').first.click()
-                await asyncio.sleep(4)
+                await asyncio.sleep(5)
                 await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
-                await asyncio.sleep(4)
+                await asyncio.sleep(5)
+                await _wait_table_loaded(page)
 
             # -------------------------------------------------------------
             # 步骤 2: 产品库同步
             # -------------------------------------------------------------
             await _notify(on_progress, "AK_SYNC", f"点击【产品库同步】，检索 SKU={main_sku or search_query}...")
             sync_btn = page.locator('button:has-text("产品库同步"), .arco-btn:has-text("产品库同步")').first
-            await sync_btn.wait_for(state="visible", timeout=20000)
+            await sync_btn.wait_for(state="visible", timeout=25000)
             await sync_btn.click()
-            await asyncio.sleep(2)
+            await asyncio.sleep(2.5)
 
             modal = page.locator(".arco-modal:visible").first
-            await modal.wait_for(state="visible", timeout=10000)
+            await modal.wait_for(state="visible", timeout=15000)
             refresh_btn = modal.locator('button:has-text("刷新"), .arco-btn:has-text("刷新")').first
             await refresh_btn.click()
-            await _wait_modal_loaded(modal)
+            await _wait_modal_loaded(modal, timeout_ms=20000)
+            await asyncio.sleep(1.5)
 
             target_modal_row = await _find_matching_row(modal, main_sku, keywords)
             if target_modal_row is None:
-                await asyncio.sleep(2)
+                await asyncio.sleep(3)
                 await refresh_btn.click()
-                await _wait_modal_loaded(modal)
+                await _wait_modal_loaded(modal, timeout_ms=20000)
+                await asyncio.sleep(1.5)
                 target_modal_row = await _find_matching_row(modal, main_sku, keywords)
 
             if target_modal_row is not None:
                 cb = target_modal_row.locator('.arco-checkbox, input[type="checkbox"]').first
                 await cb.click()
-                await asyncio.sleep(1)
+                await asyncio.sleep(1.5)
                 ok_btn = modal.locator('button:has-text("确定"), .arco-btn:has-text("确定")').last
                 await ok_btn.click()
-                await _notify(on_progress, "AK_SYNC", "产品库同步已确认提交")
-                await asyncio.sleep(4)
+                await _notify(on_progress, "AK_SYNC", "产品库同步已确认提交，等待入库...")
+                await asyncio.sleep(5)
+                await _wait_table_loaded(page)
             else:
                 await _notify(on_progress, "AK_SYNC", "产品库弹窗未发现新增记录（可能已同步），继续查找采集商品...")
                 close_btn = modal.locator('button:has-text("取消"), .arco-modal-close-btn').first
@@ -629,18 +635,20 @@ async def execute_ak_pipeline(
 
             edit_link = caiji_row.locator('a:has-text("编辑")').first
             await edit_link.click()
-            await asyncio.sleep(5)
             await page.wait_for_load_state("domcontentloaded")
+            await asyncio.sleep(5)
+            await _wait_table_loaded(page)
 
             # 3.1 运费模板
             tpl_name = (shipping_template or "普货 包邮").strip()
             shipping_item = page.locator('.arco-form-item:has-text("运费模板")')
+            await shipping_item.wait_for(state="visible", timeout=20000)
             await shipping_item.locator('.arco-select-view, input').first.click()
-            await asyncio.sleep(1)
-            await page.locator(".arco-select-option:visible").first.wait_for(state="visible", timeout=10000)
+            await asyncio.sleep(1.5)
+            await page.locator(".arco-select-option:visible").first.wait_for(state="visible", timeout=15000)
             shipping_opt = await _pick_shipping_option(page, tpl_name)
             await shipping_opt.click()
-            await asyncio.sleep(1)
+            await asyncio.sleep(1.5)
 
             # 3.2 商品分类
             raw_cat = (category or "").strip()
@@ -656,37 +664,42 @@ async def execute_ak_pipeline(
             # 点击下方【修改】
             modify_btn = page.locator('button:has-text("修改"), .arco-btn:has-text("修改")').first
             await modify_btn.scroll_into_view_if_needed()
+            await asyncio.sleep(1)
             await modify_btn.click()
-            await asyncio.sleep(4)
+            await asyncio.sleep(5)
+            await _wait_table_loaded(page)
 
             # 3.3 切换至【产品参数】批量设置报价($)并提交
             await _notify(on_progress, "AK_PRICE", f"设置 AK 售价为 ${price_str} 并提交...")
             param_tab = page.locator('.arco-tabs-tab:has-text("产品参数")').first
             await param_tab.click()
-            await asyncio.sleep(4)
+            await asyncio.sleep(5)
+            await _wait_table_loaded(page)
 
             price_input = page.locator('input[placeholder="价格"]').first
-            await price_input.wait_for(state="visible", timeout=10000)
+            await price_input.wait_for(state="visible", timeout=15000)
             await price_input.click()
             await price_input.fill("")
             await price_input.fill(price_str)
-            await asyncio.sleep(1)
+            await asyncio.sleep(1.5)
 
             batch_price_btn = page.locator('.arco-input-number:has(input[placeholder="价格"]) + button, button:has-text("批量设置")').first
             await batch_price_btn.click()
-            await asyncio.sleep(2)
+            await asyncio.sleep(3)
 
             await page.mouse.move(720, 450)
             for _ in range(10):
                 await page.mouse.wheel(0, 420)
                 await page.evaluate("window.scrollBy({top: 420, behavior: 'smooth'})")
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.6)
 
             submit_btn = page.locator('button:has-text("提交"), .arco-btn:has-text("提交")').last
-            await submit_btn.wait_for(state="visible", timeout=10000)
+            await submit_btn.wait_for(state="visible", timeout=15000)
             await submit_btn.scroll_into_view_if_needed()
+            await asyncio.sleep(1)
             await submit_btn.click()
-            await asyncio.sleep(5)
+            await asyncio.sleep(6)
+            await _wait_table_loaded(page)
 
             # 导航回商品管理
             await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=60000)
