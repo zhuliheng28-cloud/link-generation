@@ -12,8 +12,9 @@ from config import load_local_env
 load_local_env()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SESSION_ROOT = os.path.expanduser("~/.link_generation/sessions")
 MABANG_SESSION_DIR = os.path.abspath(
-    os.getenv("MABANG_SESSION_DIR") or os.path.join(BASE_DIR, "sessions", "mabang_session")
+    os.path.expanduser(os.getenv("MABANG_SESSION_DIR") or os.path.join(DEFAULT_SESSION_ROOT, "mabang_session"))
 )
 DATA_COLLECT_URL = os.getenv("MABANG_COLLECT_URL", "").strip()
 SCREENSHOTS_DIR = os.path.join(BASE_DIR, "debug_screenshots")
@@ -393,7 +394,7 @@ async def execute_mabang_pipeline(
     collect_url = (DATA_COLLECT_URL or os.getenv("MABANG_COLLECT_URL", "")).strip()
     if not collect_url:
         raise RuntimeError("未配置马帮数据采集地址：请在 .env 中设置 MABANG_COLLECT_URL")
-    session_dir = os.path.abspath(os.getenv("MABANG_SESSION_DIR") or MABANG_SESSION_DIR)
+    session_dir = os.path.abspath(os.path.expanduser(os.getenv("MABANG_SESSION_DIR") or MABANG_SESSION_DIR))
     os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
     os.makedirs(session_dir, exist_ok=True)
 
@@ -458,7 +459,43 @@ async def execute_mabang_pipeline(
                     target_frame = None
                     for _ in range(25):
                         if "login" in (page.url or "").lower():
-                            raise RuntimeError("马帮 ERP 登录态已失效，请先在 Mac 浏览器中重新登录马帮后重试")
+                            mb_user = os.getenv("MABANG_USERNAME", "").strip()
+                            mb_pass = os.getenv("MABANG_PASSWORD", "").strip()
+                            if mb_user and mb_pass:
+                                await _notify(on_progress, "MABANG_LOGIN", "检测到马帮登录页，正在使用 .env 配置自动登录...")
+                                try:
+                                    u_inp = page.locator('input[placeholder*="账号"], input[placeholder*="手机"], input[placeholder*="用户名"], input[type="text"]').first
+                                    p_inp = page.locator('input[type="password"]').first
+                                    if await u_inp.count() > 0 and await p_inp.count() > 0:
+                                        await u_inp.fill(mb_user)
+                                        await p_inp.fill(mb_pass)
+                                        await asyncio.sleep(0.5)
+                                        login_btn = page.locator('button:has-text("登录"), .el-button--primary').first
+                                        if await login_btn.count() > 0:
+                                            await login_btn.click()
+                                            await asyncio.sleep(4)
+                                except Exception:
+                                    pass
+                            if "login" in (page.url or "").lower():
+                                if headless_mabang:
+                                    raise RuntimeError("马帮 ERP 登录态已失效，请先在 Mac 浏览器中重新登录马帮后重试")
+                                await _notify(
+                                    on_progress,
+                                    "MABANG_LOGIN",
+                                    "马帮需要登录：请在 Mac 弹出的浏览器窗口中完成登录（最多等待 180 秒，登录一次后自动保存）...",
+                                )
+                                logged_in = False
+                                for _wait in range(90):
+                                    await asyncio.sleep(2)
+                                    cur_u = (page.url or "").lower()
+                                    if "login" not in cur_u:
+                                        logged_in = True
+                                        break
+                                if not logged_in:
+                                    raise RuntimeError("等待马帮手动登录超时（180秒），请重试并在 Mac 窗口中完成登录")
+                                await _notify(on_progress, "MABANG_OPEN", "马帮登录成功，正在进入数据采集页面...")
+                                await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+                                await asyncio.sleep(3)
                         for f in page.frames:
                             if "datagather" in f.url:
                                 target_frame = f

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -9,7 +10,10 @@ from config import load_local_env
 load_local_env()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-AK_SESSION_DIR = os.path.abspath(os.getenv("AK_SESSION_DIR") or os.path.join(BASE_DIR, "ak_session"))
+DEFAULT_SESSION_ROOT = os.path.expanduser("~/.link_generation/sessions")
+AK_SESSION_DIR = os.path.abspath(
+    os.path.expanduser(os.getenv("AK_SESSION_DIR") or os.path.join(DEFAULT_SESSION_ROOT, "ak_session"))
+)
 SCREENSHOTS_DIR = os.path.join(BASE_DIR, "debug_screenshots")
 
 
@@ -23,13 +27,46 @@ async def _notify(on_progress: Optional[Callable[[str, str], Awaitable[None]]], 
 
 
 def _clean_locks(session_dir: str) -> None:
-    for item in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
+    """Remove stale Chromium lock files, iCloud conflict duplicates (e.g. 'LOCK 2'), and crash flags."""
+    if not session_dir or not os.path.isdir(session_dir):
+        return
+    for item in ("SingletonLock", "SingletonCookie", "SingletonSocket", "RunningChromeVersion"):
         p = os.path.join(session_dir, item)
         if os.path.exists(p) or os.path.islink(p):
             try:
                 os.remove(p)
             except Exception:
                 pass
+    # Clean iCloud/sync conflict duplicates like "Local State 2", "RunningChromeVersion 3", "LOCK 2"
+    conflict_re = re.compile(r"^(?:Singleton\w+|RunningChromeVersion|Local State|LOCK|.*-(?:wal|shm|journal))\s+\d+$")
+    for scan_dir in (session_dir, os.path.join(session_dir, "Default")):
+        if not os.path.isdir(scan_dir):
+            continue
+        try:
+            for name in os.listdir(scan_dir):
+                if conflict_re.match(name):
+                    p = os.path.join(scan_dir, name)
+                    if os.path.isfile(p) or os.path.islink(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    # Normalize Preferences exit_type so Chrome never shows "Restore pages" or profile warning bubbles
+    pref_path = os.path.join(session_dir, "Default", "Preferences")
+    if os.path.isfile(pref_path):
+        try:
+            with open(pref_path, "r", encoding="utf-8") as f:
+                prefs = json.load(f)
+            prof = prefs.get("profile")
+            if isinstance(prof, dict) and (prof.get("exit_type") != "Normal" or prof.get("exited_cleanly") is not True):
+                prof["exit_type"] = "Normal"
+                prof["exited_cleanly"] = True
+                with open(pref_path, "w", encoding="utf-8") as f:
+                    json.dump(prefs, f, ensure_ascii=False)
+        except Exception:
+            pass
 
 
 async def _find_matching_row(container, main_sku: str, keywords: list, product_id: Optional[str] = None):
@@ -465,16 +502,23 @@ async def _pick_shipping_option(page, tpl_name: str):
 
 
 async def launch_persistent_browser(p, user_data_dir: str, headless: bool):
-    """Launch persistent Chromium/Chrome context cleanly; pass --headless=new for modern Chrome compatibility."""
-    os.makedirs(user_data_dir, exist_ok=True)
-    _clean_locks(user_data_dir)
+    """Launch persistent Chromium/Chrome context cleanly outside iCloud sync with crash-bubble suppression."""
+    resolved_dir = os.path.abspath(os.path.expanduser(user_data_dir))
+    os.makedirs(resolved_dir, exist_ok=True)
+    _clean_locks(resolved_dir)
+    args = [
+        "--disable-session-crashed-bubble",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if headless:
+        args.append("--headless=new")
     kwargs: Dict[str, Any] = dict(
-        user_data_dir=user_data_dir,
+        user_data_dir=resolved_dir,
         headless=headless,
         viewport={"width": 1440, "height": 900},
+        args=args,
     )
-    if headless:
-        kwargs["args"] = ["--headless=new"]
     try:
         return await p.chromium.launch_persistent_context(**kwargs)
     except Exception as exc:

@@ -718,12 +718,21 @@ class PipelineHelpersTests(unittest.TestCase):
 
         async def _check():
             with tempfile.TemporaryDirectory() as tmp:
+                # Verify _clean_locks removes iCloud conflict duplicates like "LOCK 2" and "Local State 2"
+                os.makedirs(os.path.join(tmp, "Default"), exist_ok=True)
+                for junk in ("SingletonLock", "Local State 2", os.path.join("Default", "LOCK 2")):
+                    with open(os.path.join(tmp, junk), "w", encoding="utf-8") as jf:
+                        jf.write("stale")
                 ctx = await ak_publisher.launch_persistent_browser(FakePlaywright(), tmp, headless=True)
                 self.assertEqual(ctx, "FAKE_CTX")
-                self.assertEqual(captured_calls[-1].get("args"), ["--headless=new"])
+                self.assertIn("--headless=new", captured_calls[-1].get("args", []))
+                self.assertIn("--disable-session-crashed-bubble", captured_calls[-1].get("args", []))
+                self.assertFalse(os.path.exists(os.path.join(tmp, "Local State 2")))
+                self.assertFalse(os.path.exists(os.path.join(tmp, "Default", "LOCK 2")))
                 ctx2 = await ak_publisher.launch_persistent_browser(FakePlaywright(), tmp, headless=False)
                 self.assertEqual(ctx2, "FAKE_CTX")
-                self.assertNotIn("args", captured_calls[-1])
+                self.assertNotIn("--headless=new", captured_calls[-1].get("args", []))
+                self.assertIn("--disable-session-crashed-bubble", captured_calls[-1].get("args", []))
 
         asyncio.run(_check())
         # Ensure pipeline_worker does not hijack app.<hash>.js with stale cached JS
