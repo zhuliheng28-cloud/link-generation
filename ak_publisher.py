@@ -128,20 +128,28 @@ async def _click_ak_reset_or_clear(page) -> None:
 
 
 async def _switch_ak_tab(page, tab_name: str, query_marker: str) -> None:
-    """Switch AK product-management tab and wait for backend query + spinner to settle."""
+    """Switch AK product-management tab, verify active tab text, and wait for backend query + spinner."""
     tab_loc = page.locator(f'.arco-tabs-tab:has-text("{tab_name}")').first
-    try:
-        async with page.expect_response(
-            lambda r: "products/query" in r.url and query_marker in r.url,
-            timeout=18000,
-        ):
-            await tab_loc.click()
-    except Exception:
+    for _ in range(2):
         try:
-            await tab_loc.click()
+            async with page.expect_response(
+                lambda r: "products/query" in r.url and query_marker in r.url,
+                timeout=18000,
+            ):
+                await tab_loc.click()
         except Exception:
-            pass
-    await _wait_table_loaded(page)
+            try:
+                await tab_loc.click()
+            except Exception:
+                pass
+        await _wait_table_loaded(page)
+        active_tab = page.locator(".arco-tabs-tab-active").first
+        try:
+            if await active_tab.count() > 0 and tab_name in (await active_tab.inner_text() or ""):
+                return
+        except Exception:
+            return
+        await asyncio.sleep(1.5)
 
 
 async def _find_in_ak_tab_with_retries(
@@ -204,10 +212,17 @@ async def _find_in_ak_tab_with_retries(
     return None
 
 
-async def _click_publish_and_confirm(page, caiji_row, on_progress=None) -> None:
-    """Click '上架' on a 采集商品 row and reliably handle modal/popconfirm + slow API response."""
+async def _click_publish_and_confirm(page, caiji_row, on_progress=None) -> str:
+    """Click '上架' on a 采集商品 row and reliably handle modal/popconfirm + already-online rows."""
     publish_btn = caiji_row.locator('a:has-text("上架"), button:has-text("上架")').first
-    await publish_btn.scroll_into_view_if_needed()
+    if await publish_btn.count() == 0:
+        unpublish_btn = caiji_row.locator('a:has-text("下架"), button:has-text("下架")').first
+        if await unpublish_btn.count() > 0:
+            await _notify(on_progress, "AK_PUBLISH", "检测到该商品已在【上架商品】状态，直接提取前台链接...")
+            return "ALREADY_ONLINE"
+        raise RuntimeError("当前商品行未找到【上架】按钮（可能页面仍处于加载或状态异常）")
+
+    await publish_btn.scroll_into_view_if_needed(timeout=10000)
     await publish_btn.click()
 
     # Wait up to 6s for Arco modal or popconfirm confirmation dialog
@@ -224,6 +239,7 @@ async def _click_publish_and_confirm(page, caiji_row, on_progress=None) -> None:
 
     await asyncio.sleep(4)
     await _wait_table_loaded(page)
+    return "PUBLISHED"
 
 
 AK_SHIPPING_TEMPLATES = [
