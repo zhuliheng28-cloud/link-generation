@@ -699,6 +699,28 @@ class PipelineHelpersTests(unittest.TestCase):
 
                 link_loc = await ak_publisher._select_online_title_link(page.locator(".arco-table-tr").first, ["NoMatchKeyword"])
                 self.assertEqual(await link_loc.get_attribute("href"), "https://web.akdropshipping.com/akProducts/554433")
+
+                # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <input id="username" name="username" value="13800000000">
+                      <input id="password" name="password" type="password" value="secret123">
+                      <input type="checkbox" name="remember" checked>
+                      <button id="login-but" onclick="window.__mabangLoggedIn=true; document.getElementById('login-but').remove()">用户登录</button>
+                    </body></html>
+                """)
+                self.assertTrue(await pipeline_worker._is_mabang_login_page(page))
+                orig_goto = page.goto
+                async def fake_goto(u, **_kw):
+                    return None
+                page.goto = fake_goto
+                try:
+                    ok = await pipeline_worker._attempt_mabang_login(page, "https://example.com/#/datagather", True, None)
+                    self.assertTrue(ok)
+                    self.assertTrue(await page.evaluate("window.__mabangLoggedIn === true"))
+                finally:
+                    page.goto = orig_goto
+
                 await browser.close()
 
         asyncio.run(_run())

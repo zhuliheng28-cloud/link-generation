@@ -358,6 +358,95 @@ async def _wait_mabang_idle(frame, timeout_ms: int = 15000, settle_s: float = 1.
         await asyncio.sleep(settle_s)
 
 
+async def _is_mabang_login_page(page) -> bool:
+    """Detect Mabang login screen (/index.htm, /login, or visible #login-but)."""
+    cur_url = (getattr(page, "url", "") or "").lower()
+    path = urlparse(cur_url).path.rstrip("/")
+    if "login" in path or path.endswith("/index.htm"):
+        return True
+    try:
+        btn = page.locator('#login-but, button:has-text("用户登录")').first
+        if await btn.count() > 0 and await btn.is_visible():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _attempt_mabang_login(
+    page,
+    collect_url: str,
+    headless_mabang: bool,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]],
+) -> bool:
+    """
+    Attempt automatic login on Mabang /index.htm using pre-filled ('记住我') credentials
+    or .env MABANG_USERNAME / MABANG_PASSWORD; falls back to manual wait (180s) if SMS/captcha appears.
+    Returns True if login completed and page was navigated to collect_url.
+    """
+    await asyncio.sleep(1.2)
+    mb_user = os.getenv("MABANG_USERNAME", "").strip()
+    mb_pass = os.getenv("MABANG_PASSWORD", "").strip()
+
+    u_inp = page.locator('#username, input[name="username"], input[placeholder*="手机登陆"], input[placeholder*="账号"]').first
+    p_inp = page.locator('#password, input[name="password"], input[placeholder*="登入密码"], input[type="password"]').first
+    remember_cb = page.locator('input[name="remember"]').first
+    login_btn = page.locator('#login-but, button:has-text("用户登录"), button:has-text("登录"), .el-button--primary').first
+
+    try:
+        cur_u = (await u_inp.input_value()).strip() if await u_inp.count() > 0 else ""
+        cur_p = (await p_inp.input_value()).strip() if await p_inp.count() > 0 else ""
+
+        if mb_user and not cur_u and await u_inp.count() > 0:
+            await u_inp.fill(mb_user)
+            cur_u = mb_user
+        if mb_pass and not cur_p and await p_inp.count() > 0:
+            await p_inp.fill(mb_pass)
+            cur_p = mb_pass
+
+        if await remember_cb.count() > 0:
+            try:
+                if not await remember_cb.is_checked():
+                    await remember_cb.check()
+            except Exception:
+                pass
+
+        if cur_u and cur_p and await login_btn.count() > 0:
+            await _notify(on_progress, "MABANG_LOGIN", "检测到马帮会话过期，正在自动点击【用户登录】...")
+            await login_btn.click()
+            for _ in range(10):
+                await asyncio.sleep(1)
+                if not await _is_mabang_login_page(page):
+                    await _notify(on_progress, "MABANG_OPEN", "马帮自动登录成功，正在跳转到数据采集页面...")
+                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+                    await asyncio.sleep(3)
+                    return True
+    except Exception:
+        pass
+
+    if not await _is_mabang_login_page(page):
+        await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+        await asyncio.sleep(3)
+        return True
+
+    if headless_mabang:
+        raise RuntimeError("马帮 ERP 登录态已失效，请在 Mac 浏览器中重新登录马帮后重试")
+
+    await _notify(
+        on_progress,
+        "MABANG_LOGIN",
+        "马帮需要完成验证或手动登录：请在 Mac 弹出的浏览器窗口中完成登录（最多等待 180 秒，登录后自动保存）...",
+    )
+    for _wait in range(90):
+        await asyncio.sleep(2)
+        if not await _is_mabang_login_page(page):
+            await _notify(on_progress, "MABANG_OPEN", "马帮登录成功，正在进入数据采集页面...")
+            await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+            await asyncio.sleep(3)
+            return True
+    raise RuntimeError("等待马帮手动登录超时（180秒），请重试并在 Mac 窗口中完成登录")
+
+
 async def _launch_browser_context(p, user_data_dir: str, headless: bool):
     return await launch_persistent_browser(p, user_data_dir, headless)
 
@@ -458,44 +547,8 @@ async def execute_mabang_pipeline(
                     await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
                     target_frame = None
                     for _ in range(25):
-                        if "login" in (page.url or "").lower():
-                            mb_user = os.getenv("MABANG_USERNAME", "").strip()
-                            mb_pass = os.getenv("MABANG_PASSWORD", "").strip()
-                            if mb_user and mb_pass:
-                                await _notify(on_progress, "MABANG_LOGIN", "检测到马帮登录页，正在使用 .env 配置自动登录...")
-                                try:
-                                    u_inp = page.locator('input[placeholder*="账号"], input[placeholder*="手机"], input[placeholder*="用户名"], input[type="text"]').first
-                                    p_inp = page.locator('input[type="password"]').first
-                                    if await u_inp.count() > 0 and await p_inp.count() > 0:
-                                        await u_inp.fill(mb_user)
-                                        await p_inp.fill(mb_pass)
-                                        await asyncio.sleep(0.5)
-                                        login_btn = page.locator('button:has-text("登录"), .el-button--primary').first
-                                        if await login_btn.count() > 0:
-                                            await login_btn.click()
-                                            await asyncio.sleep(4)
-                                except Exception:
-                                    pass
-                            if "login" in (page.url or "").lower():
-                                if headless_mabang:
-                                    raise RuntimeError("马帮 ERP 登录态已失效，请先在 Mac 浏览器中重新登录马帮后重试")
-                                await _notify(
-                                    on_progress,
-                                    "MABANG_LOGIN",
-                                    "马帮需要登录：请在 Mac 弹出的浏览器窗口中完成登录（最多等待 180 秒，登录一次后自动保存）...",
-                                )
-                                logged_in = False
-                                for _wait in range(90):
-                                    await asyncio.sleep(2)
-                                    cur_u = (page.url or "").lower()
-                                    if "login" not in cur_u:
-                                        logged_in = True
-                                        break
-                                if not logged_in:
-                                    raise RuntimeError("等待马帮手动登录超时（180秒），请重试并在 Mac 窗口中完成登录")
-                                await _notify(on_progress, "MABANG_OPEN", "马帮登录成功，正在进入数据采集页面...")
-                                await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
-                                await asyncio.sleep(3)
+                        if await _is_mabang_login_page(page):
+                            await _attempt_mabang_login(page, collect_url, headless_mabang, on_progress)
                         for f in page.frames:
                             if "datagather" in f.url:
                                 target_frame = f
