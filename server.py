@@ -8,24 +8,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import ipaddress
 import json
 import math
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import uuid
 from datetime import datetime
 from email.header import decode_header
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
-from urllib.parse import quote, urlparse
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote, urljoin, urlparse
 
+import aiohttp
 from aiohttp import web
 
-from ak_publisher import AK_CATEGORY_PRESETS, AK_SHIPPING_TEMPLATES, SCREENSHOTS_DIR
+from ak_publisher import AK_CATEGORY_PRESETS, AK_SHIPPING_TEMPLATES, SCREENSHOTS_DIR, normalize_product_image_url
 from config import load_local_env
-from pipeline_worker import detect_platform, execute_mabang_pipeline, format_user_error
+from pipeline_worker import detect_platform, execute_mabang_pipeline, extract_source_item_id, format_user_error
 
 load_local_env()
 from quote_engine import (
@@ -143,6 +146,113 @@ def safe_path_inside(base_dir: str, target_path: str) -> str:
     if not real_target.startswith(real_base + os.sep):
         raise web.HTTPForbidden(text="Forbidden path")
     return real_target
+
+
+_THUMB_EXT_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _detect_image_extension(raw: bytes) -> Optional[str]:
+    if len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if len(raw) >= 6 and raw[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _is_forbidden_ip_str(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+async def _validate_remote_image_host(url: str, allow_private_urls: bool = False) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if allow_private_urls:
+        return True
+    if host.lower() in ("localhost", "localhost.localdomain"):
+        return False
+    # Fast check if host itself is a literal IP
+    try:
+        ipaddress.ip_address(host)
+        return not _is_forbidden_ip_str(host)
+    except ValueError:
+        pass
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    return all(not _is_forbidden_ip_str(info[4][0]) for info in infos if info and info[4])
+
+
+async def download_safe_image_bytes(
+    image_url: str,
+    allow_private_urls: bool = False,
+    max_bytes: int = 5 * 1024 * 1024,
+) -> Optional[Tuple[bytes, str]]:
+    """Download an extracted cover image safely (SSRF host checks + manual redirects + magic-byte validation)."""
+    cur_url = normalize_product_image_url(image_url)
+    if not cur_url:
+        return None
+    timeout = aiohttp.ClientTimeout(total=12)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for _hop in range(3):
+                if not await _validate_remote_image_host(cur_url, allow_private_urls=allow_private_urls):
+                    return None
+                async with session.get(cur_url, headers=headers, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            return None
+                        cur_url = normalize_product_image_url(urljoin(cur_url, loc))
+                        if not cur_url:
+                            return None
+                        continue
+                    if resp.status != 200:
+                        return None
+                    chunks: List[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = await resp.content.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    ext = _detect_image_extension(raw)
+                    if not ext:
+                        return None
+                    return raw, ext
+    except Exception:
+        return None
+    return None
 
 
 def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Workstation") -> Dict[str, Any]:
@@ -290,6 +400,7 @@ def create_app(
     data_dir: Optional[str] = None,
     sync_dist_on_startup: Optional[bool] = None,
     max_workers: Optional[int] = None,
+    allow_private_image_urls: bool = False,
 ) -> web.Application:
     load_local_env()
     resolved_data_dir = (
@@ -298,9 +409,11 @@ def create_app(
     )
     uploads_dir = os.path.join(resolved_data_dir, "uploads")
     quotes_out_dir = os.path.join(resolved_data_dir, "quotes")
+    thumbnails_dir = os.path.join(resolved_data_dir, "thumbnails")
     os.makedirs(resolved_data_dir, exist_ok=True)
     os.makedirs(uploads_dir, exist_ok=True)
     os.makedirs(quotes_out_dir, exist_ok=True)
+    os.makedirs(thumbnails_dir, exist_ok=True)
 
     should_sync_dist = (port > 0) if sync_dist_on_startup is None else bool(sync_dist_on_startup)
     if max_workers is not None:
@@ -352,6 +465,65 @@ def create_app(
         if not runtime["shutting_down"] and task_id not in runtime["cancelled_ids"]:
             await app[KEY_TASK_QUEUE].put(task_id)
 
+    async def _apply_task_metadata(task_id: str, img_url: str = "", title: str = "", emit_sse: bool = True) -> Optional[Dict[str, Any]]:
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return None
+        cur = task_store.get_task(task_id)
+        if not cur:
+            return None
+        clean_img = normalize_product_image_url(img_url)
+        clean_title = str(title or "").strip()[:300]
+        updates: Dict[str, Any] = {}
+        if clean_img and clean_img != (cur.get("product_image") or ""):
+            updates["product_image"] = clean_img
+        if clean_title and clean_title != (cur.get("product_title") or ""):
+            updates["product_title"] = clean_title
+        if clean_img and (not cur.get("thumbnail_file") or clean_img != (cur.get("product_image") or "")):
+            dl = await download_safe_image_bytes(clean_img, allow_private_urls=allow_private_image_urls)
+            if dl is not None:
+                raw_bytes, ext = dl
+                fname = f"{task_id}{ext}"
+                out_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, fname))
+                with open(out_path, "wb") as f_out:
+                    f_out.write(raw_bytes)
+                updates["thumbnail_file"] = fname
+        if not updates:
+            return cur
+        updated = task_store.update_task(task_id, **updates)
+        if updated and emit_sse:
+            await broadcast_event("progress", updated)
+        return updated
+
+    async def _create_and_enqueue_task(prepared: Dict[str, Any]) -> Dict[str, Any]:
+        cached = task_store.find_cached_thumbnail_for_source(
+            prepared["url"],
+            extract_source_item_id(prepared["url"]),
+        )
+        task = task_store.create_task(prepared)
+        if cached and cached.get("thumbnail_file"):
+            try:
+                src_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, cached["thumbnail_file"]))
+                if os.path.exists(src_path):
+                    ext = os.path.splitext(cached["thumbnail_file"])[1] or ".jpg"
+                    if ext not in _THUMB_EXT_CONTENT_TYPES:
+                        ext = ".jpg"
+                    new_fname = f"{task['task_id']}{ext}"
+                    dst_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, new_fname))
+                    shutil.copyfile(src_path, dst_path)
+                    updated = task_store.update_task(
+                        task["task_id"],
+                        thumbnail_file=new_fname,
+                        product_image=cached.get("product_image") or "",
+                        product_title=cached.get("product_title") or "",
+                    )
+                    if updated:
+                        task = updated
+            except Exception:
+                pass
+        await app[KEY_TASK_QUEUE].put(task["task_id"])
+        await broadcast_event("created", task)
+        return task
+
     async def background_worker(worker_slot: int) -> None:
         queue: asyncio.Queue = app[KEY_TASK_QUEUE]
         runtime = app[KEY_RUNTIME]
@@ -392,6 +564,16 @@ def create_app(
                     if updated:
                         await broadcast_event("progress", updated)
 
+                async def on_metadata(meta: Dict[str, Any]) -> None:
+                    if task_id in cancelled_ids or not isinstance(meta, dict):
+                        return
+                    await _apply_task_metadata(
+                        task_id,
+                        img_url=str(meta.get("product_image") or ""),
+                        title=str(meta.get("product_title") or ""),
+                        emit_sse=True,
+                    )
+
                 runner_kwargs: Dict[str, Any] = {
                     "target_url": task["url"],
                     "quote_usd": float(task["quote_usd"]),
@@ -408,6 +590,8 @@ def create_app(
                         runner_kwargs["task_id"] = task_id
                     if "worker_slot" in sig.parameters or has_var_kw:
                         runner_kwargs["worker_slot"] = worker_slot
+                    if "on_metadata" in sig.parameters or has_var_kw:
+                        runner_kwargs["on_metadata"] = on_metadata
                 except Exception:
                     pass
 
@@ -426,9 +610,17 @@ def create_app(
                         await broadcast_event("cancelled", cancelled_task)
                     continue
 
+                # Save product cover image thumbnail if returned in final result
+                ak_res = result.get("ak_result") or {}
+                final_img = str(result.get("product_image") or ak_res.get("product_image") or "")
+                final_title = str(result.get("product_title") or "")
+                if final_img or final_title:
+                    meta_task = await _apply_task_metadata(task_id, img_url=final_img, title=final_title, emit_sse=False)
+                    if meta_task:
+                        task = meta_task
+
                 # Save filled quote workbook (.xlsx)
                 prelim_task = dict(task)
-                ak_res = result.get("ak_result") or {}
                 prelim_task["main_sku"] = result.get("main_sku")
                 prelim_task["translated_title"] = result.get("translated_title")
                 prelim_task["ak_product_id"] = ak_res.get("product_id")
@@ -749,9 +941,7 @@ def create_app(
         try:
             body = await request.json()
             prepared = prepare_task_payload(body)
-            task = task_store.create_task(prepared)
-            await app[KEY_TASK_QUEUE].put(task["task_id"])
-            await broadcast_event("created", task)
+            task = await _create_and_enqueue_task(prepared)
             return json_utf8({"code": 200, "task": task}, status=200)
         except Exception as e:
             return json_utf8({"error": str(e)}, status=400)
@@ -770,12 +960,7 @@ def create_app(
             # Validate all items upfront before creating any task (atomic all-or-nothing validation)
             prepared_list = [prepare_task_payload(raw_item, default_client=default_client) for raw_item in raw_items]
 
-            created = []
-            for prepared in prepared_list:
-                task = task_store.create_task(prepared)
-                await app[KEY_TASK_QUEUE].put(task["task_id"])
-                await broadcast_event("created", task)
-                created.append(task)
+            created = [await _create_and_enqueue_task(prepared) for prepared in prepared_list]
             return json_utf8({"code": 200, "created": created})
         except Exception as e:
             return json_utf8({"error": str(e)}, status=400)
@@ -840,7 +1025,13 @@ def create_app(
         if task["status"] == "PROCESSING":
             return json_utf8({"error": "任务正在执行中，无法删除"}, status=409)
         deleted = task_store.delete_task(task_id)
-        for base_d, fname in ((quotes_out_dir, f"{task_id}.xlsx"), (SCREENSHOTS_DIR, f"error_{task_id}.png")):
+        cleanup_targets = [
+            (quotes_out_dir, f"{task_id}.xlsx"),
+            (SCREENSHOTS_DIR, f"error_{task_id}.png"),
+        ]
+        if deleted and deleted.get("thumbnail_file"):
+            cleanup_targets.append((thumbnails_dir, deleted["thumbnail_file"]))
+        for base_d, fname in cleanup_targets:
             try:
                 p = safe_path_inside(base_d, os.path.join(base_d, fname))
                 if os.path.exists(p):
@@ -850,6 +1041,26 @@ def create_app(
         if deleted:
             await broadcast_event("deleted", deleted)
         return json_utf8({"code": 200, "deleted": task_id})
+
+    async def handle_task_thumbnail(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        fname = os.path.basename(str((task or {}).get("thumbnail_file") or "").strip())
+        if not task or not fname:
+            return json_utf8({"error": "暂无商品首图"}, status=404)
+        thumb_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, fname))
+        if not os.path.exists(thumb_path):
+            return json_utf8({"error": "暂无商品首图"}, status=404)
+        ext = os.path.splitext(fname)[1].lower()
+        ct = _THUMB_EXT_CONTENT_TYPES.get(ext, "image/jpeg")
+        with open(thumb_path, "rb") as f:
+            return web.Response(
+                body=f.read(),
+                content_type=ct,
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
 
     async def handle_error_screenshot(request: web.Request) -> web.Response:
         task_id = os.path.basename(request.match_info["task_id"])
@@ -1010,6 +1221,7 @@ def create_app(
     app.router.add_post("/api/tasks/{task_id}/cancel", handle_cancel_task)
     app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
     app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
+    app.router.add_get("/api/tasks/{task_id}/thumbnail", handle_task_thumbnail)
     app.router.add_get("/api/tasks/{task_id}/error-screenshot", handle_error_screenshot)
     app.router.add_get("/api/sync/completed", handle_sync_completed)
     app.router.add_get("/api/events", handle_events)

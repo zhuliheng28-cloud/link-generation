@@ -871,10 +871,10 @@ textarea {
   white-space: nowrap;
 }
 
-.tasks-table thead th:nth-child(1) { inline-size: 32%; }
-.tasks-table thead th:nth-child(2) { inline-size: 15%; }
-.tasks-table thead th:nth-child(3) { inline-size: 23%; }
-.tasks-table thead th:nth-child(4) { inline-size: 30%; }
+.tasks-table thead th:nth-child(1) { inline-size: 36%; }
+.tasks-table thead th:nth-child(2) { inline-size: 14%; }
+.tasks-table thead th:nth-child(3) { inline-size: 21%; }
+.tasks-table thead th:nth-child(4) { inline-size: 29%; }
 
 .tasks-table tbody th,
 .tasks-table tbody td {
@@ -897,6 +897,64 @@ textarea {
 .tasks-table tbody tr:hover td,
 .tasks-table tbody tr:hover th {
   background: #f8fafc;
+}
+
+.task-item-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  min-inline-size: 0;
+}
+
+.task-thumb-btn {
+  flex: 0 0 54px;
+  inline-size: 54px;
+  block-size: 54px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text-muted);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.task-thumb-btn:hover {
+  border-color: #93c5fd;
+  transform: translateY(-1px);
+}
+
+.task-thumb-img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.task-thumb-empty svg {
+  inline-size: 22px;
+  block-size: 22px;
+  opacity: 0.55;
+}
+
+.task-info-col {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.task-product-title {
+  display: block;
+  font-size: 0.77rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-block-start: 0.16rem;
 }
 
 .task-id-line {
@@ -1125,6 +1183,53 @@ dialog::backdrop {
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   margin-block-start: 0.5rem;
+}
+
+.detail-product-hero {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0.72rem;
+  margin-block-end: 0.9rem;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.detail-hero-link {
+  flex: 0 0 88px;
+  display: block;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.detail-hero-img {
+  inline-size: 88px;
+  block-size: 88px;
+  object-fit: cover;
+  display: block;
+}
+
+.detail-hero-meta {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.detail-hero-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.detail-hero-sub {
+  margin: 0.25rem 0 0;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 
 /* Toast Region (Popover API in Top Layer) */

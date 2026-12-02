@@ -21,6 +21,9 @@ ALLOWED_UPDATE_FIELDS = {
     "stage_message",
     "main_sku",
     "translated_title",
+    "product_image",
+    "product_title",
+    "thumbnail_file",
     "ak_product_id",
     "ak_frontend_url",
     "ak_direct_url",
@@ -76,6 +79,9 @@ class TaskStore:
                     stage_message TEXT NOT NULL DEFAULT '已同步到 Mac，等待队列处理',
                     main_sku TEXT,
                     translated_title TEXT,
+                    product_image TEXT NOT NULL DEFAULT '',
+                    product_title TEXT NOT NULL DEFAULT '',
+                    thumbnail_file TEXT NOT NULL DEFAULT '',
                     ak_product_id TEXT,
                     ak_frontend_url TEXT,
                     ak_direct_url TEXT,
@@ -88,6 +94,16 @@ class TaskStore:
                 )
                 """
             )
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for col_name, col_def in (
+                ("product_image", "TEXT NOT NULL DEFAULT ''"),
+                ("product_title", "TEXT NOT NULL DEFAULT ''"),
+                ("thumbnail_file", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_seq ON tasks(completed_seq)")
             conn.commit()
@@ -104,12 +120,20 @@ class TaskStore:
                 d["result"] = None
         else:
             d["result"] = None
+        thumb = os.path.basename(str(d.get("thumbnail_file") or "").strip())
+        d["thumbnail_file"] = thumb
+        d["thumbnail_url"] = f"/api/tasks/{d['task_id']}/thumbnail" if thumb else ""
         return d
 
     def create_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         short_rand = uuid.uuid4().hex[:4].upper()
         task_id = f"T{datetime.now().strftime('%m%d%H%M%S')}-{short_rand}"
+        raw_img = str(payload.get("product_image") or "").strip()
+        if not raw_img.lower().startswith(("http://", "https://")):
+            raw_img = ""
+        raw_title = str(payload.get("product_title") or "").strip()[:300]
+        raw_thumb = os.path.basename(str(payload.get("thumbnail_file") or "").strip())
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -117,8 +141,9 @@ class TaskStore:
                     task_id, client_name, url, platform, country, exchange_rate, margin_pct,
                     cost_cny, weight_g, weight_kg, preference, quote_usd, freight_cny, profit_cny,
                     channel, logistics_attr, quote_source, shipping_template, category, note,
+                    product_image, product_title, thumbnail_file,
                     status, stage_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -141,6 +166,9 @@ class TaskStore:
                     str(payload.get("shipping_template") or "普货 包邮"),
                     str(payload.get("category") or "自动判断"),
                     str(payload.get("note") or "")[:300],
+                    raw_img[:1024],
+                    raw_title,
+                    raw_thumb[:128],
                     "QUEUED",
                     "已同步至 Mac 队列，等待执行采集",
                     now,
@@ -150,6 +178,30 @@ class TaskStore:
             conn.commit()
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_dict(row)  # type: ignore[return-value]
+
+    def find_cached_thumbnail_for_source(self, url: str, offer_id: str = "") -> Optional[Dict[str, str]]:
+        """Look up an existing cached thumbnail/title for the exact URL or 1688/Taobao item ID."""
+        clean_url = (url or "").strip()
+        clean_id = (offer_id or "").strip()
+        with self._lock, self._connect() as conn:
+            row = None
+            if clean_url:
+                row = conn.execute(
+                    "SELECT product_image, product_title, thumbnail_file FROM tasks WHERE url = ? AND thumbnail_file != '' ORDER BY id DESC LIMIT 1",
+                    (clean_url,),
+                ).fetchone()
+            if row is None and len(clean_id) >= 6 and clean_id.isdigit():
+                row = conn.execute(
+                    "SELECT product_image, product_title, thumbnail_file FROM tasks WHERE url LIKE ? AND thumbnail_file != '' ORDER BY id DESC LIMIT 1",
+                    (f"%{clean_id}%",),
+                ).fetchone()
+            if row is None:
+                return None
+            return {
+                "product_image": str(row["product_image"] or ""),
+                "product_title": str(row["product_title"] or ""),
+                "thumbnail_file": os.path.basename(str(row["thumbnail_file"] or "").strip()),
+            }
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -201,6 +253,9 @@ class TaskStore:
     def mark_completed(self, task_id: str, result: Dict[str, Any], quote_xlsx_path: str = "") -> Optional[Dict[str, Any]]:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ak_res = result.get("ak_result") or {}
+        res_img = str(result.get("product_image") or ak_res.get("product_image") or "").strip()[:1024]
+        res_title = str(result.get("product_title") or "").strip()[:300]
+        res_thumb = os.path.basename(str(result.get("thumbnail_file") or "").strip())[:128]
         with self._lock, self._connect() as conn:
             max_row = conn.execute("SELECT COALESCE(MAX(completed_seq), 0) AS m FROM tasks").fetchone()
             next_seq = int(max_row["m"]) + 1
@@ -211,6 +266,9 @@ class TaskStore:
                     stage_message = '已完成上架并生成 AK 链接，已同步回 Windows',
                     main_sku = ?,
                     translated_title = ?,
+                    product_image = COALESCE(NULLIF(?, ''), product_image),
+                    product_title = COALESCE(NULLIF(?, ''), product_title),
+                    thumbnail_file = COALESCE(NULLIF(?, ''), thumbnail_file),
                     ak_product_id = ?,
                     ak_frontend_url = ?,
                     ak_direct_url = ?,
@@ -224,6 +282,9 @@ class TaskStore:
                 (
                     result.get("main_sku") or "",
                     result.get("translated_title") or "",
+                    res_img,
+                    res_title,
+                    res_thumb,
                     str(ak_res.get("product_id") or ""),
                     str(ak_res.get("frontend_url") or ak_res.get("direct_product_url") or ""),
                     str(ak_res.get("direct_product_url") or ""),

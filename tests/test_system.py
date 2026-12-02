@@ -716,6 +716,31 @@ class PipelineHelpersTests(unittest.TestCase):
                 link_loc = await ak_publisher._select_online_title_link(page.locator(".arco-table-tr").first, ["NoMatchKeyword"])
                 self.assertEqual(await link_loc.get_attribute("href"), "https://web.akdropshipping.com/akProducts/554433")
 
+                # Verify 1688 cover image normalization and table row DOM extraction
+                self.assertEqual(
+                    ak_publisher.normalize_product_image_url("//cbu01.alicdn.com/img/ibank/demo.jpg"),
+                    "https://cbu01.alicdn.com/img/ibank/demo.jpg",
+                )
+                self.assertEqual(ak_publisher.normalize_product_image_url("https://detail.1688.com/offer/123.html"), "")
+                cov_img, cov_title = pipeline_worker.extract_item_cover_and_title({
+                    "picurl": "//cbu01.alicdn.com/img/ibank/cover1.jpg",
+                    "url": "https://detail.1688.com/offer/123.html",
+                    "chineseName": "夏季防晒冰丝袖套",
+                })
+                self.assertEqual(cov_img, "https://cbu01.alicdn.com/img/ibank/cover1.jpg")
+                self.assertEqual(cov_title, "夏季防晒冰丝袖套")
+
+                await page.set_content("""
+                    <!doctype html><html><body><table><tbody>
+                      <tr class="el-table__row">
+                        <td><img src="//cbu01.alicdn.com/img/ibank/row_first.jpg"></td>
+                        <td>2371C9190639B86</td>
+                      </tr>
+                    </tbody></table></body></html>
+                """)
+                row_img = await ak_publisher.extract_row_product_image(page.locator(".el-table__row").first)
+                self.assertEqual(row_img, "https://cbu01.alicdn.com/img/ibank/row_first.jpg")
+
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""
                     <!doctype html><html><body>
@@ -874,6 +899,38 @@ class StorageAndRecoveryTests(unittest.TestCase):
             pending = st.list_pending_tasks()
             self.assertEqual(len(pending), 1)
             self.assertEqual(pending[0]["status"], "QUEUED")
+
+            # Verify seamless ALTER TABLE migration on legacy SQLite DB missing new thumbnail columns
+            import sqlite3
+            legacy_db = os.path.join(tmp, "legacy.db")
+            with sqlite3.connect(legacy_db) as conn:
+                conn.execute("""
+                    CREATE TABLE tasks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id TEXT UNIQUE NOT NULL,
+                        client_name TEXT NOT NULL DEFAULT 'Win',
+                        url TEXT NOT NULL,
+                        platform TEXT NOT NULL DEFAULT '1688',
+                        quote_usd REAL NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'SUCCESS',
+                        completed_seq INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                """)
+                conn.execute(
+                    "INSERT INTO tasks (task_id, url, quote_usd, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    ("T-OLD-1", "https://detail.1688.com/offer/888888.html", 12.34, "2026-12-01 00:00:00", "2026-12-01 00:00:00"),
+                )
+            migrated = storage.TaskStore(db_path=legacy_db)
+            old_row = migrated.get_task("T-OLD-1")
+            self.assertIsNotNone(old_row)
+            self.assertEqual(old_row["thumbnail_file"], "")
+            self.assertEqual(old_row["product_image"], "")
+            migrated.update_task("T-OLD-1", product_image="https://cbu01.alicdn.com/img/a.jpg", thumbnail_file="T-OLD-1.jpg", product_title="旧任务标题")
+            cached_hit = migrated.find_cached_thumbnail_for_source("https://detail.1688.com/offer/888888.html?spm=1", "888888")
+            self.assertIsNotNone(cached_hit)
+            self.assertEqual(cached_hit["thumbnail_file"], "T-OLD-1.jpg")
 
 
 class ServerApiAndBrowserTests(AioHTTPTestCase):
@@ -1147,9 +1204,13 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(r_del.status, 200)
         r_gone = await self.client.get(f"/api/tasks/{fail_tid}")
         self.assertEqual(r_gone.status, 404)
-        # Missing screenshot returns 404 cleanly
+        # Missing screenshot & missing thumbnail return 404 cleanly; SSRF loopback image URL rejected by default
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
+        r_thumb_404 = await self.client.get(f"/api/tasks/{task_id}/thumbnail")
+        self.assertEqual(r_thumb_404.status, 404)
+        ssrf_blocked = await server.download_safe_image_bytes("http://127.0.0.1:8888/favicon.ico", allow_private_urls=False)
+        self.assertIsNone(ssrf_blocked)
 
         # Verify 3 parallel workers actually execute >= 2 (up to 3) tasks concurrently
         self.peak_concurrent = 0
@@ -1216,12 +1277,24 @@ class PlaywrightWebUITests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 db_path = os.path.join(tmp, "ui.db")
                 store = storage.TaskStore(db_path=db_path)
+                port_ref = {"port": 0}
+                tiny_png = (
+                    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00"
+                    b"\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+                )
 
                 async def ui_fake_worker(**kwargs):
-                    if "slow-ui-cancel" in (kwargs.get("target_url") or ""):
+                    target_u = kwargs.get("target_url") or ""
+                    if "slow-ui-cancel" in target_u:
                         if kwargs.get("on_progress"):
                             await kwargs["on_progress"]("MABANG_WAIT", "采集等待中")
                         await asyncio.sleep(5)
+                    if "cover-test" in target_u and kwargs.get("on_metadata"):
+                        await kwargs["on_metadata"]({
+                            "product_image": f"http://127.0.0.1:{port_ref['port']}/test-assets/1688-cover.png",
+                            "product_title": "1688 极简银饰戒指",
+                        })
                     if kwargs.get("on_progress"):
                         await kwargs["on_progress"]("AK_DONE", "完成")
                     await asyncio.sleep(0.1)
@@ -1243,12 +1316,19 @@ class PlaywrightWebUITests(unittest.TestCase):
                     port=0,
                     data_dir=tmp,
                     sync_dist_on_startup=False,
+                    allow_private_image_urls=True,
                 )
+
+                async def _serve_cover(_req):
+                    return aiohttp.web.Response(body=tiny_png, content_type="image/png")
+
+                app.router.add_get("/test-assets/1688-cover.png", _serve_cover)
                 runner = aiohttp.web.AppRunner(app)
                 await runner.setup()
                 site = aiohttp.web.TCPSite(runner, host="127.0.0.1", port=0)
                 await site.start()
                 port = site._server.sockets[0].getsockname()[1]
+                port_ref["port"] = port
                 base_url = f"http://127.0.0.1:{port}"
 
                 console_errors = []
@@ -1401,9 +1481,21 @@ class PlaywrightWebUITests(unittest.TestCase):
                     mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
                     self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
 
-                    # Restore desktop viewport & verify UI '取消' button stops a running task cleanly
+                    # Restore desktop viewport, submit cover-test URL, verify 1688 thumbnail & hero modal, then verify cancel button
                     await page.set_viewport_size({"width": 1366, "height": 860})
                     await page.locator("#tab-manual").click()
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/cover-test-9988.html")
+                    await page.locator("#btn-submit-manual").click()
+                    thumb_img = page.locator("#tasks-tbody img.task-thumb-img").first
+                    await thumb_img.wait_for(state="visible", timeout=6000)
+                    await asyncio.sleep(0.2)
+                    self.assertTrue(await thumb_img.evaluate("img => img.complete && img.naturalWidth > 0"))
+                    self.assertIn("1688 极简银饰戒指", await page.locator("#tasks-tbody").inner_text())
+                    # Click thumbnail to open enlarged hero preview in detail dialog
+                    await page.locator("#tasks-tbody .task-thumb-btn").first.click()
+                    await page.locator("#detail-dialog[open] img.detail-hero-img").wait_for(state="visible", timeout=3000)
+                    await page.locator('#detail-dialog button:has-text("关闭")').click()
+
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/slow-ui-cancel.html")
                     await page.locator("#btn-submit-manual").click()
                     cancel_btn = page.locator('#tasks-tbody button:has-text("取消")').first

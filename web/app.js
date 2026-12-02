@@ -863,6 +863,38 @@
     return ts.length >= 16 ? ts.slice(5, 16) : ts;
   }
 
+  function createThumbPlaceholderSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.7");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "3");
+    rect.setAttribute("y", "4");
+    rect.setAttribute("width", "18");
+    rect.setAttribute("height", "16");
+    rect.setAttribute("rx", "2.5");
+    const circ = document.createElementNS(ns, "circle");
+    circ.setAttribute("cx", "8.5");
+    circ.setAttribute("cy", "9.5");
+    circ.setAttribute("r", "1.5");
+    const poly = document.createElementNS(ns, "path");
+    poly.setAttribute("d", "M21 15l-4.5-4.5L7 20");
+    svg.appendChild(rect);
+    svg.appendChild(circ);
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function taskThumbPath(t) {
+    const fname = (t && t.thumbnail_file ? String(t.thumbnail_file).trim() : "");
+    if (!fname || !t.task_id) return "";
+    return `/api/tasks/${encodeURIComponent(t.task_id)}/thumbnail?v=${encodeURIComponent(fname)}`;
+  }
+
   function renderTasks() {
     const q = state.filterQuery.trim().toLowerCase();
     const sf = state.statusFilter;
@@ -876,6 +908,8 @@
       const hay = [
         t.task_id,
         t.client_name,
+        t.product_title,
+        t.translated_title,
         t.url,
         t.main_sku,
         t.ak_frontend_url,
@@ -908,13 +942,44 @@
     for (const t of filtered) {
       const tr = document.createElement("tr");
 
-      // Col 1: Task ID + Platform + Source URL + Meta
+      // Col 1: 1688 Cover Thumbnail + Task ID + Platform + Title + Source URL + Meta
       const th = el("th");
       th.scope = "row";
+      const wrap = el("div", "task-item-wrap");
+
+      const thumbSrc = taskThumbPath(t);
+      const thumbBtn = el("button", thumbSrc ? "task-thumb-btn" : "task-thumb-btn task-thumb-empty");
+      thumbBtn.type = "button";
+      thumbBtn.title = thumbSrc ? "点击查看商品首图与明细" : "暂未采集到商品首图，点击查看明细";
+      thumbBtn.setAttribute("aria-label", `查看任务 ${t.task_id || ""} 商品图片与明细`);
+      thumbBtn.addEventListener("click", () => openTaskDetail(t));
+      if (thumbSrc) {
+        const img = el("img", "task-thumb-img");
+        img.src = thumbSrc;
+        img.alt = t.product_title || t.translated_title || `任务 ${t.task_id} 首图`;
+        img.loading = "lazy";
+        img.addEventListener("error", () => {
+          thumbBtn.classList.add("task-thumb-empty");
+          thumbBtn.replaceChildren(createThumbPlaceholderSvg());
+        });
+        thumbBtn.appendChild(img);
+      } else {
+        thumbBtn.appendChild(createThumbPlaceholderSvg());
+      }
+      wrap.appendChild(thumbBtn);
+
+      const infoCol = el("div", "task-info-col");
       const idLine = el("div", "task-id-line mono");
       idLine.appendChild(document.createTextNode(t.task_id || ""));
       idLine.appendChild(el("span", "platform-tag", t.platform || "other"));
-      th.appendChild(idLine);
+      infoCol.appendChild(idLine);
+
+      const displayTitle = (t.product_title || t.translated_title || "").trim();
+      if (displayTitle) {
+        const titleEl = el("span", "task-product-title", displayTitle);
+        titleEl.title = displayTitle;
+        infoCol.appendChild(titleEl);
+      }
 
       const safeSrc = safeHttpUrl(t.url);
       if (safeSrc) {
@@ -923,11 +988,13 @@
         a.target = "_blank";
         a.rel = "noopener noreferrer";
         a.title = t.url;
-        th.appendChild(a);
+        infoCol.appendChild(a);
       } else {
-        th.appendChild(el("span", "url-truncate", t.url || "-"));
+        infoCol.appendChild(el("span", "url-truncate", t.url || "-"));
       }
-      th.appendChild(el("span", "sub-meta", `${t.client_name || "-"} · ${shortTime(t.updated_at)}`));
+      infoCol.appendChild(el("span", "sub-meta", `${t.client_name || "-"} · ${shortTime(t.updated_at)}`));
+      wrap.appendChild(infoCol);
+      th.appendChild(wrap);
       tr.appendChild(th);
 
       // Col 2: Quote + Cost/Weight + Channel
@@ -1038,6 +1105,33 @@
     const body = els.detailBody;
     body.replaceChildren();
 
+    const heroThumb = taskThumbPath(task);
+    if (heroThumb || task.product_title) {
+      const hero = el("div", "detail-product-hero");
+      if (heroThumb) {
+        const aHero = el("a", "detail-hero-link");
+        aHero.href = heroThumb;
+        aHero.target = "_blank";
+        aHero.rel = "noopener noreferrer";
+        aHero.title = "在新标签页查看大图";
+        const img = el("img", "detail-hero-img");
+        img.src = heroThumb;
+        img.alt = task.product_title || task.translated_title || `任务 ${task.task_id} 首图`;
+        aHero.appendChild(img);
+        hero.appendChild(aHero);
+      }
+      const meta = el("div", "detail-hero-meta");
+      meta.appendChild(el("p", "detail-hero-title", task.product_title || task.translated_title || `任务 ${task.task_id}`));
+      const subParts = [];
+      if (task.translated_title && task.translated_title !== task.product_title) subParts.push(task.translated_title);
+      if (task.main_sku) subParts.push(`SKU: ${task.main_sku}`);
+      if (subParts.length) {
+        meta.appendChild(el("p", "detail-hero-sub mono", subParts.join(" · ")));
+      }
+      hero.appendChild(meta);
+      body.appendChild(hero);
+    }
+
     const grid = el("dl", "detail-grid");
     const pairs = [
       ["提交终端", task.client_name || "-", false],
@@ -1051,6 +1145,9 @@
       ["采集源地址", task.url || "-", true],
       ["AK 前台链接", task.ak_frontend_url || task.ak_direct_url || "尚未生成", true],
     ];
+    if (task.product_title) {
+      pairs.push(["中文标题", task.product_title, true]);
+    }
     if (task.translated_title) {
       pairs.push(["英文标题", task.translated_title, true]);
     }

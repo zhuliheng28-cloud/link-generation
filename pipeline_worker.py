@@ -2,11 +2,18 @@ import asyncio
 import os
 import random
 import re
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
-from ak_publisher import execute_ak_pipeline, infer_ak_category, launch_persistent_browser, prepare_slot_session_dir
+from ak_publisher import (
+    execute_ak_pipeline,
+    extract_row_product_image,
+    infer_ak_category,
+    launch_persistent_browser,
+    normalize_product_image_url,
+    prepare_slot_session_dir,
+)
 from config import load_local_env
 
 load_local_env()
@@ -468,6 +475,25 @@ def format_user_error(exc: Exception) -> str:
     return first_line[:300]
 
 
+def extract_item_cover_and_title(item: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """Extract the first product image URL (e.g. 1688 picurl) and Chinese title from a Mabang item dict."""
+    if not isinstance(item, dict):
+        return "", ""
+    img = ""
+    for key in ("picurl", "picUrl", "mainImg", "mainImage", "imageUrl", "imgUrl", "img", "url"):
+        cand = normalize_product_image_url(item.get(key))
+        if cand:
+            img = cand
+            break
+    title = ""
+    for tkey in ("chineseName", "shortName", "title", "name", "productName"):
+        tval = str(item.get(tkey) or "").strip()
+        if tval:
+            title = tval[:300]
+            break
+    return img, title
+
+
 _OFFER_LOCKS: Dict[str, asyncio.Lock] = {}
 
 
@@ -487,6 +513,7 @@ async def execute_mabang_pipeline(
     headless_mabang: bool = False,
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+    on_metadata: Optional[Callable[[Dict[str, str]], Awaitable[None]]] = None,
     task_id: str = "",
     worker_slot: int = 0,
 ) -> Dict[str, Any]:
@@ -510,6 +537,7 @@ async def execute_mabang_pipeline(
             headless_mabang=headless_mabang,
             headless_ak=headless_ak,
             on_progress=on_progress,
+            on_metadata=on_metadata,
             task_id=task_id,
             worker_slot=worker_slot,
             collect_url=collect_url,
@@ -526,6 +554,7 @@ async def _execute_mabang_pipeline_unlocked(
     headless_mabang: bool,
     headless_ak: bool,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]],
+    on_metadata: Optional[Callable[[Dict[str, str]], Awaitable[None]]],
     task_id: str,
     worker_slot: int,
     collect_url: str,
@@ -537,8 +566,27 @@ async def _execute_mabang_pipeline_unlocked(
     target_row_text = ""
     translated_title = ""
     main_sku = ""
+    product_image = ""
+    product_title = ""
     messages = []
     dev_msgs = []
+
+    async def _emit_meta(img: str = "", title: str = "") -> None:
+        nonlocal product_image, product_title
+        changed = False
+        clean_img = normalize_product_image_url(img)
+        clean_title = str(title or "").strip()[:300]
+        if clean_img and clean_img != product_image:
+            product_image = clean_img
+            changed = True
+        if clean_title and clean_title != product_title:
+            product_title = clean_title
+            changed = True
+        if changed and on_metadata is not None:
+            try:
+                await on_metadata({"product_image": product_image, "product_title": product_title})
+            except Exception:
+                pass
 
     async with async_playwright() as p:
         context = await _launch_browser_context(p, session_dir, headless_mabang)
@@ -549,6 +597,7 @@ async def _execute_mabang_pipeline_unlocked(
             page = context.pages[0] if context.pages else await context.new_page()
 
             captured_products: Dict[str, Dict[str, Any]] = {}
+            pre_submit_by_offer: Dict[str, Dict[str, Any]] = {}
             seen_ids_before_submit = set()
             seen_offers_before_submit = set()
             after_submit = False
@@ -563,11 +612,14 @@ async def _execute_mabang_pipeline_unlocked(
                                 if pid:
                                     seen_ids_before_submit.add(pid)
                                 if it.get("offerId"):
-                                    seen_offers_before_submit.add(str(it["offerId"]))
+                                    oid = str(it["offerId"])
+                                    seen_offers_before_submit.add(oid)
+                                    pre_submit_by_offer.setdefault(oid, it)
                                 if it.get("gatherUrl"):
                                     g_id = extract_source_item_id(str(it["gatherUrl"]))
                                     if g_id:
                                         seen_offers_before_submit.add(g_id)
+                                        pre_submit_by_offer.setdefault(g_id, it)
                                 continue
                             if it.get("offerId"):
                                 captured_products[str(it["offerId"])] = it
@@ -632,6 +684,9 @@ async def _execute_mabang_pipeline_unlocked(
             except Exception:
                 pass
             await _wait_mabang_idle(target_frame, timeout_ms=10000, settle_s=2.5)
+            if offer_id and offer_id in pre_submit_by_offer:
+                pre_img, pre_title = extract_item_cover_and_title(pre_submit_by_offer[offer_id])
+                await _emit_meta(pre_img, pre_title)
 
             # ---------------------------------------------------------
             # 步骤 1: 提交采集链接（先稳步填入并确认，再点开始采集）
@@ -778,6 +833,10 @@ async def _execute_mabang_pipeline_unlocked(
                     raise RuntimeError(f"采集入库超时：未在马帮采集列表中定位到目标商品 (offer_id={offer_id or target_url})")
 
             target_row_text = await target_row.inner_text()
+            item_img, item_title = extract_item_cover_and_title(target_item)
+            if not item_img:
+                item_img = await extract_row_product_image(target_row)
+            await _emit_meta(item_img, item_title)
 
             # ---------------------------------------------------------
             # 步骤 3: 点击编辑进入详情
@@ -804,6 +863,17 @@ async def _execute_mabang_pipeline_unlocked(
 
             await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=45000)
             await _wait_mabang_idle(detail_frame, timeout_ms=25000, settle_s=2.5)
+            if not product_image:
+                try:
+                    detail_img = await detail_frame.evaluate(
+                        """() => {
+                            const imgs = Array.from(document.querySelectorAll('img[src*="alicdn.com"], img[src*="aliyuncs.com"], .el-upload-list__item img, .pic-list img'));
+                            return imgs.map(im => im.currentSrc || im.src || '').find(Boolean) || '';
+                        }"""
+                    )
+                    await _emit_meta(detail_img, "")
+                except Exception:
+                    pass
 
             # ---------------------------------------------------------
             # 步骤 4: 标题翻译 (英语)
@@ -1027,10 +1097,14 @@ async def _execute_mabang_pipeline_unlocked(
         task_id=task_id,
         worker_slot=worker_slot,
     )
+    if not product_image and ak_res.get("product_image"):
+        product_image = normalize_product_image_url(ak_res.get("product_image"))
 
     return {
         "main_sku": main_sku,
         "translated_title": translated_title,
+        "product_image": product_image,
+        "product_title": product_title,
         "resolved_category": resolved_category,
         "raw_info": target_row_text[:120].strip(),
         "mabang_messages": messages + dev_msgs,

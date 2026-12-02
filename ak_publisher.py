@@ -28,6 +28,56 @@ async def _notify(on_progress: Optional[Callable[[str, str], Awaitable[None]]], 
             pass
 
 
+def normalize_product_image_url(raw: Any) -> str:
+    """Normalize an extracted product cover URL (handles protocol-relative alicdn URLs; skips icons/HTML)."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("//"):
+        txt = "https:" + txt
+    low = txt.lower()
+    if not low.startswith(("http://", "https://")):
+        return ""
+    if any(
+        skip in low
+        for skip in (
+            ".svg",
+            "data:image",
+            "loading",
+            "placeholder",
+            "noimg",
+            "logo-large",
+            "icon_shopify",
+            "1688.com/offer",
+            "item.taobao.com",
+            "detail.tmall.com",
+            ".html",
+        )
+    ):
+        return ""
+    return txt[:1024]
+
+
+async def extract_row_product_image(row_locator) -> str:
+    """Extract the first genuine product thumbnail URL from a Mabang/AK table row."""
+    if row_locator is None:
+        return ""
+    try:
+        candidates = await row_locator.evaluate(
+            """(row) => Array.from(row.querySelectorAll('img')).map(im => ({
+                src: im.currentSrc || im.getAttribute('src') || im.getAttribute('data-src') || '',
+                w: Number(im.naturalWidth || 0)
+            }))"""
+        )
+        for cand in candidates or []:
+            norm = normalize_product_image_url(cand.get("src"))
+            if norm and (cand.get("w", 0) == 0 or cand.get("w", 0) >= 32):
+                return norm
+    except Exception:
+        pass
+    return ""
+
+
 _SLOT_SEED_LOCK = threading.Lock()
 
 
@@ -798,6 +848,7 @@ async def execute_ak_pipeline(
             row_text = await caiji_row.inner_text()
             m_id = re.search(r"\b(\d{5,9})\b", row_text)
             product_id = m_id.group(1) if m_id else None
+            ak_product_image = await extract_row_product_image(caiji_row)
             await _notify(on_progress, "AK_EDIT", f"在采集列表定位到商品 ID={product_id}，进入编辑填写报价 ${price_str}...")
 
             edit_link = caiji_row.locator('a:has-text("编辑")').first
@@ -936,6 +987,8 @@ async def execute_ak_pipeline(
 
             await online_row.wait_for(state="visible", timeout=15000)
             row_text_online = await online_row.inner_text()
+            if not ak_product_image:
+                ak_product_image = await extract_row_product_image(online_row)
             if not product_id:
                 m_id2 = re.search(r"\b(\d{5,9})\b", row_text_online)
                 if m_id2:
@@ -974,6 +1027,7 @@ async def execute_ak_pipeline(
                 "price_usd": price_str,
                 "frontend_url": final_url,
                 "direct_product_url": canonical_url,
+                "product_image": ak_product_image,
             }
         except Exception:
             if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
