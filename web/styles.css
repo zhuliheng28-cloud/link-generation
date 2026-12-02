@@ -968,6 +968,7 @@ textarea {
 .status-PROCESSING { background: var(--accent-soft); color: var(--accent); }
 .status-SUCCESS { background: var(--success-soft); color: var(--success); }
 .status-FAILED { background: var(--danger-soft); color: var(--danger); }
+.status-CANCELLED { background: #f1f5f9; color: var(--text-secondary); }
 
 .ak-link-box {
   display: flex;

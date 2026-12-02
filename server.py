@@ -269,6 +269,9 @@ KEY_HEADLESS_AK = web.AppKey("headless_ak", bool)
 KEY_TASK_QUEUE = web.AppKey("task_queue", asyncio.Queue)
 KEY_SSE_SUBS = web.AppKey("sse_subscribers", set)
 KEY_WORKER_TASK = web.AppKey("worker_task", object)
+KEY_ACTIVE_RUNNERS = web.AppKey("active_runners", dict)
+KEY_CANCELLED_IDS = web.AppKey("cancelled_ids", set)
+KEY_SHUTTING_DOWN = web.AppKey("shutting_down", bool)
 
 
 def create_app(
@@ -307,6 +310,9 @@ def create_app(
     app[KEY_TASK_QUEUE] = asyncio.Queue()
     app[KEY_SSE_SUBS] = set()
     app[KEY_WORKER_TASK] = None
+    app[KEY_ACTIVE_RUNNERS] = {}
+    app[KEY_CANCELLED_IDS] = set()
+    app[KEY_SHUTTING_DOWN] = False
 
     async def broadcast_event(event_kind: str, task: Dict[str, Any]) -> None:
         subs: Set[asyncio.Queue] = app[KEY_SSE_SUBS]
@@ -322,12 +328,16 @@ def create_app(
 
     async def background_worker() -> None:
         queue: asyncio.Queue = app[KEY_TASK_QUEUE]
+        active_runners: Dict[str, asyncio.Task] = app[KEY_ACTIVE_RUNNERS]
+        cancelled_ids: Set[str] = app[KEY_CANCELLED_IDS]
         print("[Mac-Terminal] 后台采集与刊登工作协程已启动，等待队列任务...")
         while True:
             task_id = await queue.get()
+            runner_task: Optional[asyncio.Task] = None
             try:
                 task = task_store.get_task(task_id)
-                if not task or task["status"] == "SUCCESS":
+                if not task or task["status"] in ("SUCCESS", "CANCELLED") or task_id in cancelled_ids:
+                    cancelled_ids.discard(task_id)
                     continue
 
                 task = task_store.update_task(
@@ -341,6 +351,8 @@ def create_app(
                 print(f"\n[Mac-Terminal] >>> 开始处理 [{task_id}] 来源:{task['client_name']} 报价:${task['quote_usd']} URL:{task['url']}")
 
                 async def on_progress(stage: str, msg: str) -> None:
+                    if task_id in cancelled_ids:
+                        return
                     updated = task_store.update_task(task_id, stage_message=f"[{stage}] {msg}")
                     if updated:
                         await broadcast_event("progress", updated)
@@ -363,7 +375,20 @@ def create_app(
                 except Exception:
                     pass
 
-                result = await pipeline_runner(**runner_kwargs)
+                runner_task = asyncio.create_task(pipeline_runner(**runner_kwargs))
+                active_runners[task_id] = runner_task
+                result = await runner_task
+
+                if task_id in cancelled_ids:
+                    cancelled_task = task_store.update_task(
+                        task_id,
+                        status="CANCELLED",
+                        stage_message="已手动取消任务",
+                        error=None,
+                    )
+                    if cancelled_task:
+                        await broadcast_event("cancelled", cancelled_task)
+                    continue
 
                 # Save filled quote workbook (.xlsx)
                 prelim_task = dict(task)
@@ -384,8 +409,37 @@ def create_app(
                     print(f"[Mac-Terminal] [OK] 任务完成 [{task_id}] SKU={completed_task.get('main_sku')} AK链接={ak_url}")
 
             except asyncio.CancelledError:
+                if runner_task is not None and not runner_task.done():
+                    runner_task.cancel()
+                    try:
+                        await runner_task
+                    except BaseException:
+                        pass
+                if not app[KEY_SHUTTING_DOWN] and task_id in cancelled_ids:
+                    cancelled_ids.discard(task_id)
+                    print(f"[Mac-Terminal] [CANCELLED] 任务 [{task_id}] 已手动取消")
+                    cancelled_task = task_store.update_task(
+                        task_id,
+                        status="CANCELLED",
+                        stage_message="已手动取消任务",
+                        error=None,
+                    )
+                    if cancelled_task:
+                        await broadcast_event("cancelled", cancelled_task)
+                    continue
                 raise
             except Exception as exc:
+                if task_id in cancelled_ids:
+                    cancelled_ids.discard(task_id)
+                    cancelled_task = task_store.update_task(
+                        task_id,
+                        status="CANCELLED",
+                        stage_message="已手动取消任务",
+                        error=None,
+                    )
+                    if cancelled_task:
+                        await broadcast_event("cancelled", cancelled_task)
+                    continue
                 err_msg = format_user_error(exc)
                 print(f"[Mac-Terminal] [ERR] 任务 [{task_id}] 异常: {err_msg}")
                 failed_task = task_store.update_task(
@@ -397,6 +451,8 @@ def create_app(
                 if failed_task:
                     await broadcast_event("failed", failed_task)
             finally:
+                active_runners.pop(task_id, None)
+                cancelled_ids.discard(task_id)
                 queue.task_done()
 
     async def on_startup(the_app: web.Application) -> None:
@@ -413,6 +469,7 @@ def create_app(
         the_app[KEY_WORKER_TASK] = asyncio.create_task(background_worker())
 
     async def on_shutdown(the_app: web.Application) -> None:
+        the_app[KEY_SHUTTING_DOWN] = True
         wt = the_app.get(KEY_WORKER_TASK)
         if wt:
             wt.cancel()
@@ -682,10 +739,31 @@ def create_app(
             return json_utf8({"error": "未找到任务"}, status=404)
         if task["status"] == "PROCESSING":
             return json_utf8({"error": "任务正在执行中，无需重复提交"}, status=409)
+        app[KEY_CANCELLED_IDS].discard(task_id)
         updated = task_store.requeue_task(task_id)
         await app[KEY_TASK_QUEUE].put(task_id)
         if updated:
             await broadcast_event("progress", updated)
+        return json_utf8({"code": 200, "task": updated})
+
+    async def handle_cancel_task(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        if task["status"] not in ("QUEUED", "PROCESSING"):
+            return json_utf8({"error": "当前任务状态无需取消"}, status=409)
+
+        app[KEY_CANCELLED_IDS].add(task_id)
+        runner = app[KEY_ACTIVE_RUNNERS].get(task_id)
+        msg = "正在取消任务并关闭采集窗口..." if runner is not None else "已手动取消任务"
+        updated = task_store.update_task(task_id, status="CANCELLED", stage_message=msg, error=None)
+        if runner is not None and not runner.done():
+            runner.cancel()
+        if updated:
+            await broadcast_event("cancelled", updated)
         return json_utf8({"code": 200, "task": updated})
 
     async def handle_delete_task(request: web.Request) -> web.Response:
@@ -865,6 +943,7 @@ def create_app(
     app.router.add_get("/api/tasks", handle_list_tasks)
     app.router.add_get("/api/tasks/{task_id}", handle_get_task)
     app.router.add_delete("/api/tasks/{task_id}", handle_delete_task)
+    app.router.add_post("/api/tasks/{task_id}/cancel", handle_cancel_task)
     app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
     app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
     app.router.add_get("/api/tasks/{task_id}/error-screenshot", handle_error_screenshot)

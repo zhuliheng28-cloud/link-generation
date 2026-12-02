@@ -856,6 +856,8 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.store = storage.TaskStore(db_path=db_path)
         self.fail_once = {"flag": False}
 
+        self.cancel_cleanup_observed = False
+
         async def fake_worker(
             target_url,
             quote_usd=9.99,
@@ -865,6 +867,13 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             headless_ak=True,
             on_progress=None,
         ):
+            if "slow-cancel" in target_url:
+                try:
+                    if on_progress:
+                        await on_progress("MABANG_COLLECT", "正在缓慢采集中")
+                    await asyncio.sleep(5)
+                finally:
+                    self.cancel_cleanup_observed = True
             if "fail-once" in target_url and not self.fail_once["flag"]:
                 self.fail_once["flag"] = True
                 raise RuntimeError("模拟瞬时网络超时")
@@ -1081,6 +1090,40 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
 
+        # 11. In-flight task cancellation (PROCESSING -> CANCELLED) & worker loop survives for next task
+        r_slow = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/slow-cancel.html", "quote_usd": 18})
+        slow_tid = (await r_slow.json())["task"]["task_id"]
+        for _ in range(40):
+            cur = await (await self.client.get(f"/api/tasks/{slow_tid}")).json()
+            if cur["status"] == "PROCESSING":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(cur["status"], "PROCESSING")
+
+        r_can = await self.client.post(f"/api/tasks/{slow_tid}/cancel")
+        self.assertEqual(r_can.status, 200)
+        for _ in range(40):
+            cur = await (await self.client.get(f"/api/tasks/{slow_tid}")).json()
+            if cur["status"] == "CANCELLED" and self.cancel_cleanup_observed:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(cur["status"], "CANCELLED")
+        self.assertTrue(self.cancel_cleanup_observed)
+
+        # Cannot cancel an already cancelled task (409)
+        r_can2 = await self.client.post(f"/api/tasks/{slow_tid}/cancel")
+        self.assertEqual(r_can2.status, 409)
+
+        # Subsequent task processes normally (background_worker survived cancellation)
+        r_after = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/after-cancel.html", "quote_usd": 20})
+        after_tid = (await r_after.json())["task"]["task_id"]
+        for _ in range(40):
+            cur_after = await (await self.client.get(f"/api/tasks/{after_tid}")).json()
+            if cur_after["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(cur_after["status"], "SUCCESS")
+
 
 class PlaywrightWebUITests(unittest.TestCase):
     def test_web_ui_end_to_end_with_real_browser(self):
@@ -1092,6 +1135,10 @@ class PlaywrightWebUITests(unittest.TestCase):
                 store = storage.TaskStore(db_path=db_path)
 
                 async def ui_fake_worker(**kwargs):
+                    if "slow-ui-cancel" in (kwargs.get("target_url") or ""):
+                        if kwargs.get("on_progress"):
+                            await kwargs["on_progress"]("MABANG_WAIT", "采集等待中")
+                        await asyncio.sleep(5)
                     if kwargs.get("on_progress"):
                         await kwargs["on_progress"]("AK_DONE", "完成")
                     await asyncio.sleep(0.1)
@@ -1270,6 +1317,16 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await asyncio.sleep(0.2)
                     mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
                     self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
+
+                    # Restore desktop viewport & verify UI '取消' button stops a running task cleanly
+                    await page.set_viewport_size({"width": 1366, "height": 860})
+                    await page.locator("#tab-manual").click()
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/slow-ui-cancel.html")
+                    await page.locator("#btn-submit-manual").click()
+                    cancel_btn = page.locator('#tasks-tbody button:has-text("取消")').first
+                    await cancel_btn.wait_for(state="visible", timeout=5000)
+                    await cancel_btn.click()
+                    await page.locator('#tasks-tbody .status-CANCELLED:has-text("已取消")').first.wait_for(state="visible", timeout=5000)
 
                     await browser.close()
                 await runner.cleanup()

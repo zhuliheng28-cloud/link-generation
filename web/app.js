@@ -851,6 +851,7 @@
       case "PROCESSING": return "采集中";
       case "SUCCESS": return "已上架";
       case "FAILED": return "异常";
+      case "CANCELLED": return "已取消";
       default: return status || "-";
     }
   }
@@ -868,6 +869,7 @@
       if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING") return false;
       if (sf === "SUCCESS" && t.status !== "SUCCESS") return false;
       if (sf === "FAILED" && t.status !== "FAILED") return false;
+      if (sf === "CANCELLED" && t.status !== "CANCELLED") return false;
       if (!q) return true;
       const hay = [
         t.task_id,
@@ -974,7 +976,13 @@
         copyBtn.addEventListener("click", () => copyText(akUrl, copyBtn));
         actions.appendChild(copyBtn);
       }
-      if (t.status === "FAILED") {
+      if (t.status === "QUEUED" || t.status === "PROCESSING") {
+        const cancelBtn = el("button", "btn btn-secondary btn-xs", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => cancelTask(t.task_id, cancelBtn));
+        actions.appendChild(cancelBtn);
+      }
+      if (t.status === "FAILED" || t.status === "CANCELLED") {
         const retryBtn = el("button", "btn btn-primary btn-xs", "重试");
         retryBtn.type = "button";
         retryBtn.addEventListener("click", () => retryTask(t.task_id));
@@ -1133,6 +1141,37 @@
     els.detailDialog.showModal();
   }
 
+  async function cancelTask(taskId, btn) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "取消中...";
+    }
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.task) upsertTask(data.task);
+        showToast("已取消采集", `任务 ${taskId} 已停止`, "info");
+        await fetchTasks();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        showToast("取消失败", d.error || "无法取消该任务", "error");
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "取消";
+        }
+      }
+    } catch (err) {
+      showToast("取消请求失败", err.message, "error");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "取消";
+      }
+    }
+  }
+
   async function retryTask(taskId) {
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, {
@@ -1229,6 +1268,12 @@
             `任务 ${payload.task.task_id} 异常`,
             payload.task.error || "执行异常",
             "error"
+          );
+        } else if (payload.event === "cancelled" && payload.task) {
+          showToast(
+            `任务 ${payload.task.task_id} 已取消`,
+            "可随时点击重试重新加入采集队列",
+            "info"
           );
         }
       } catch {}

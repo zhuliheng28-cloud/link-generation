@@ -956,8 +956,8 @@ async def execute_mabang_pipeline(
             raise
         finally:
             try:
-                await context.close()
-            except Exception:
+                await asyncio.wait_for(context.close(), timeout=6.0)
+            except BaseException:
                 pass
 
     # ---------------------------------------------------------

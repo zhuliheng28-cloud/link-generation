@@ -870,8 +870,8 @@ async def execute_ak_pipeline(
             raise
         finally:
             try:
-                await ctx.close()
-            except Exception:
+                await asyncio.wait_for(ctx.close(), timeout=6.0)
+            except BaseException:
                 pass
 
 
