@@ -71,6 +71,12 @@ class QuoteEngineTests(unittest.TestCase):
         self.assertEqual(len(c_gap["channels"]), 11)
 
     def test_channel_preferences(self):
+        c_def = quote_engine.calculate_quote(65, 680)
+        self.assertEqual(c_def["recommended"]["channel"], "Aliexpress 普货")
+        self.assertEqual(c_def["recommended"]["quote_usd"], 31.11)
+        c_gen = quote_engine.calculate_quote(65, 680, preference="普货最低")
+        self.assertEqual(c_gen["recommended"]["channel"], "3CQ-普货")
+        self.assertEqual(c_gen["recommended"]["quote_usd"], 28.25)
         c_bat = quote_engine.calculate_quote(65, 680, preference="带电最低")
         self.assertTrue("带电" in c_bat["recommended"]["logistics_attr"] or "电池" in c_bat["recommended"]["logistics_attr"])
         c_spc = quote_engine.calculate_quote(65, 680, preference="特货最低")
@@ -98,8 +104,17 @@ class QuoteEngineTests(unittest.TestCase):
         parsed = quote_engine.parse_uploaded_file("新报价表20230504(3).xlsm", raw_xlsm, fallback_url="https://detail.1688.com/offer/123456.html")
         self.assertEqual(parsed["format"], "quote_template")
         self.assertEqual(len(parsed["items"]), 1)
-        self.assertEqual(parsed["items"][0]["quote_usd"], 28.25)
+        self.assertEqual(parsed["items"][0]["quote_usd"], 31.11)
+        self.assertEqual(parsed["items"][0]["channel"], "Aliexpress 普货")
         self.assertEqual(parsed["items"][0]["weight_g"], 680.0)
+
+        parsed_gen = quote_engine.parse_uploaded_file(
+            "新报价表20230504(3).xlsm",
+            raw_xlsm,
+            fallback_url="https://detail.1688.com/offer/123456.html",
+            preference="普货最低",
+        )
+        self.assertEqual(parsed_gen["items"][0]["quote_usd"], 28.25)
 
         # Modify ONLY C3 (margin_pct=30) without running Excel macro -> engine must detect stale F3 and recalculate!
         wb_margin = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
@@ -213,7 +228,8 @@ class QuoteEngineTests(unittest.TestCase):
             )
             wb = openpyxl.load_workbook(out_xlsx)
             ws = wb["Sheet1"]
-            self.assertAlmostEqual(float(ws["F3"].value), 28.2508, places=3)
+            self.assertAlmostEqual(float(ws["F3"].value), 31.1097, places=3)
+            self.assertEqual(ws["I3"].value, "Aliexpress 普货")
             self.assertEqual(ws["O3"].value, "https://web.akdropshipping.com/akProducts/556677")
             wb.close()
 
@@ -756,6 +772,16 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertNotIn("--headless=new", captured_calls[-1].get("args", []))
                 self.assertIn("--disable-session-crashed-bubble", captured_calls[-1].get("args", []))
 
+                # Verify isolated slot directories for concurrent workers & cookie seeding
+                base_slot = os.path.join(tmp, "slot_base")
+                os.makedirs(os.path.join(base_slot, "Default"), exist_ok=True)
+                with open(os.path.join(base_slot, "Default", "Cookies"), "wb") as cf:
+                    cf.write(b"cookie_seed")
+                self.assertEqual(ak_publisher.prepare_slot_session_dir(base_slot, 0), os.path.abspath(base_slot))
+                slot1 = ak_publisher.prepare_slot_session_dir(base_slot, 1)
+                self.assertEqual(slot1, os.path.abspath(f"{base_slot}_w1"))
+                self.assertTrue(os.path.isfile(os.path.join(slot1, "Default", "Cookies")))
+
         asyncio.run(_check())
         # Ensure pipeline_worker does not hijack app.<hash>.js with stale cached JS
         with open(os.path.join(ROOT_DIR, "pipeline_worker.py"), encoding="utf-8") as f:
@@ -824,10 +850,11 @@ class WindowsBuilderTests(unittest.TestCase):
             finally:
                 os.environ.pop("TEST_CFG_KEY", None)
 
-        for fname in ("config.py", "ak_publisher.py", "pipeline_worker.py", "server.py", "quote_engine.py", "storage.py", "win_client_builder.py"):
+        for fname in ("config.py", "ak_publisher.py", "pipeline_worker.py", "server.py", "quote_engine.py", "storage.py", "win_client_builder.py", ".env.example"):
             with open(os.path.join(ROOT_DIR, fname), encoding="utf-8") as f:
                 src = f.read()
             self.assertNotIn("@@123456", src, f"Hardcoded password leaked in {fname}")
+            self.assertIsNone(re.search(r"\d+@qq\.com", src), f"Personal email leaked in {fname}")
             self.assertNotIn("a171325.", src, f"Local machine username leaked in {fname}")
             self.assertNotIn("901067.private.mabangerp.com", src, f"Private tenant URL leaked in {fname}")
 
@@ -855,8 +882,11 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         db_path = os.path.join(self.tmp_dir.name, "test.db")
         self.store = storage.TaskStore(db_path=db_path)
         self.fail_once = {"flag": False}
-
+        self.fail_always_calls = 0
+        self.unblock_fail_always = False
         self.cancel_cleanup_observed = False
+        self.active_concurrent = 0
+        self.peak_concurrent = 0
 
         async def fake_worker(
             target_url,
@@ -866,32 +896,44 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             headless_mabang=False,
             headless_ak=True,
             on_progress=None,
+            worker_slot=0,
         ):
-            if "slow-cancel" in target_url:
-                try:
-                    if on_progress:
-                        await on_progress("MABANG_COLLECT", "正在缓慢采集中")
-                    await asyncio.sleep(5)
-                finally:
-                    self.cancel_cleanup_observed = True
-            if "fail-once" in target_url and not self.fail_once["flag"]:
-                self.fail_once["flag"] = True
-                raise RuntimeError("模拟瞬时网络超时")
-            if on_progress:
-                await on_progress("MABANG_COLLECT", "测试采集入库中")
-            await asyncio.sleep(0.05)
-            return {
-                "main_sku": "LHJ888666",
-                "translated_title": "Test Product Title",
-                "ak_result": {
+            self.active_concurrent += 1
+            if self.active_concurrent > self.peak_concurrent:
+                self.peak_concurrent = self.active_concurrent
+            try:
+                if "parallel-" in target_url:
+                    await asyncio.sleep(0.25)
+                if "slow-cancel" in target_url:
+                    try:
+                        if on_progress:
+                            await on_progress("MABANG_COLLECT", "正在缓慢采集中")
+                        await asyncio.sleep(5)
+                    finally:
+                        self.cancel_cleanup_observed = True
+                if "fail-once" in target_url and not self.fail_once["flag"]:
+                    self.fail_once["flag"] = True
+                    raise RuntimeError("模拟瞬时网络超时")
+                if "fail-always" in target_url and not self.unblock_fail_always:
+                    self.fail_always_calls += 1
+                    raise RuntimeError("模拟持续网络超时")
+                if on_progress:
+                    await on_progress("MABANG_COLLECT", "测试采集入库中")
+                await asyncio.sleep(0.05)
+                return {
+                    "main_sku": "LHJ888666",
+                    "translated_title": "Test Product Title",
+                    "ak_result": {
+                        "status": "SUCCESS",
+                        "product_id": "998877",
+                        "price_usd": f"{float(quote_usd):.2f}",
+                        "frontend_url": "https://web.akdropshipping.com/akproducts/998877",
+                        "direct_product_url": "https://web.akdropshipping.com/akproducts/998877",
+                    },
                     "status": "SUCCESS",
-                    "product_id": "998877",
-                    "price_usd": f"{float(quote_usd):.2f}",
-                    "frontend_url": "https://web.akdropshipping.com/akProducts/998877",
-                    "direct_product_url": "https://web.akdropshipping.com/akProducts/998877",
-                },
-                "status": "SUCCESS",
-            }
+                }
+            finally:
+                self.active_concurrent -= 1
 
         return server.create_app(
             store=self.store,
@@ -899,6 +941,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             port=0,
             data_dir=self.tmp_dir.name,
             sync_dist_on_startup=False,
+            max_workers=3,
         )
 
     async def tearDownAsync(self):
@@ -918,7 +961,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_bad = await self.client.post("/api/tasks", json={"url": "javascript:alert(1)", "quote_usd": 10})
         self.assertEqual(r_bad.status, 400)
 
-        # 3. Submit Taobao URL with auto quote calc (cost=65, weight=680g -> $28.25)
+        # 3. Submit Taobao URL with default Aliexpress 普货 calc (cost=65, weight=680g -> $31.11)
         r_sub = await self.client.post(
             "/api/tasks",
             json={
@@ -933,7 +976,8 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(r_sub.status, 200)
         sub_json = await r_sub.json()
         task_id = sub_json["task"]["task_id"]
-        self.assertEqual(sub_json["task"]["quote_usd"], 28.25)
+        self.assertEqual(sub_json["task"]["quote_usd"], 31.11)
+        self.assertEqual(sub_json["task"]["channel"], "Aliexpress 普货")
         self.assertEqual(sub_json["task"]["platform"], "taobao")
 
         # Wait for fake_worker completion
@@ -947,7 +991,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             await asyncio.sleep(0.05)
         self.assertIsNotNone(completed_task)
         self.assertEqual(completed_task["main_sku"], "LHJ888666")
-        self.assertEqual(completed_task["ak_frontend_url"], "https://web.akdropshipping.com/akProducts/998877")
+        self.assertEqual(completed_task["ak_frontend_url"], "https://web.akdropshipping.com/akproducts/998877")
 
         # 4. Incremental sync endpoint for Windows agent
         r_sync = await self.client.get("/api/sync/completed?since_seq=0")
@@ -965,7 +1009,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_xlsx = await self.client.get(f"/api/tasks/{task_id}/quote.xlsx")
         self.assertEqual(r_xlsx.status, 200)
         wb = openpyxl.load_workbook(io.BytesIO(await r_xlsx.read()))
-        self.assertEqual(wb["Sheet1"]["O3"].value, "https://web.akdropshipping.com/akProducts/998877")
+        self.assertEqual(wb["Sheet1"]["O3"].value, "https://web.akdropshipping.com/akproducts/998877")
         wb.close()
 
         # 6. Path traversal rejection
@@ -999,7 +1043,8 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_up = await self.client.post("/api/quote/parse-file", data=form)
         self.assertEqual(r_up.status, 200)
         up_json = await r_up.json()
-        self.assertEqual(up_json["items"][0]["quote_usd"], 28.25)
+        self.assertEqual(up_json["items"][0]["quote_usd"], 31.11)
+        self.assertEqual(up_json["items"][0]["channel"], "Aliexpress 普货")
 
         from email.header import Header
         b64_fn = Header("新报价表20230504(3).xlsm", "utf-8").encode()
@@ -1051,27 +1096,43 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         )
         self.assertEqual(r_prev.status, 200)
         wb_prev = openpyxl.load_workbook(io.BytesIO(await r_prev.read()))
-        self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 28.2508, places=3)
+        self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 31.1097, places=3)
         wb_prev.close()
 
-        # 10. Failure & Retry flow + DELETE task + /api/info readiness metadata
+        # 10. Auto-retry once on transient failure + persistent Failure & manual Retry + 3-worker parallelism + /api/info
         r_info = await self.client.get("/api/info")
         self.assertEqual(r_info.status, 200)
         info_json = await r_info.json()
         self.assertIn("mabang_configured", info_json)
+        self.assertIn("ak_frontend_configured", info_json)
+        self.assertEqual(info_json["max_concurrent_workers"], 3)
+        self.assertEqual(info_json["default_preference"], "Aliexpress 普货")
         self.assertIn("shipping_templates", info_json)
         self.assertIn("菜鸟特货包邮", info_json["shipping_templates"])
         self.assertIn("category_presets", info_json)
         self.assertIn("戒指(Rings)", info_json["category_presets"])
 
-        r_f = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/fail-once.html", "quote_usd": 15})
+        # fail-once recovers automatically without manual retry
+        r_fo = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/fail-once.html", "quote_usd": 15})
+        fo_tid = (await r_fo.json())["task"]["task_id"]
+        for _ in range(60):
+            t_fo = await (await self.client.get(f"/api/tasks/{fo_tid}")).json()
+            if t_fo["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(t_fo["status"], "SUCCESS")
+
+        # fail-always auto-retries once (2 calls total), then marks FAILED, then manual /retry succeeds
+        r_f = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/fail-always.html", "quote_usd": 15})
         fail_tid = (await r_f.json())["task"]["task_id"]
-        for _ in range(40):
+        for _ in range(80):
             t_cur = await (await self.client.get(f"/api/tasks/{fail_tid}")).json()
             if t_cur["status"] == "FAILED":
                 break
             await asyncio.sleep(0.05)
         self.assertEqual(t_cur["status"], "FAILED")
+        self.assertEqual(self.fail_always_calls, 2)
+        self.unblock_fail_always = True
         r_ret = await self.client.post(f"/api/tasks/{fail_tid}/retry")
         self.assertEqual(r_ret.status, 200)
         for _ in range(40):
@@ -1089,6 +1150,28 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         # Missing screenshot returns 404 cleanly
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
+
+        # Verify 3 parallel workers actually execute >= 2 (up to 3) tasks concurrently
+        self.peak_concurrent = 0
+        r_par = await self.client.post(
+            "/api/tasks/batch",
+            json={
+                "items": [
+                    {"url": "https://detail.1688.com/offer/parallel-1.html", "quote_usd": 11},
+                    {"url": "https://detail.1688.com/offer/parallel-2.html", "quote_usd": 12},
+                    {"url": "https://detail.1688.com/offer/parallel-3.html", "quote_usd": 13},
+                ]
+            },
+        )
+        self.assertEqual(r_par.status, 200)
+        par_ids = [x["task_id"] for x in (await r_par.json())["created"]]
+        for _ in range(50):
+            statuses = [(await (await self.client.get(f"/api/tasks/{pid}")).json())["status"] for pid in par_ids]
+            if all(s == "SUCCESS" for s in statuses):
+                break
+            await asyncio.sleep(0.05)
+        self.assertGreaterEqual(self.peak_concurrent, 2)
+        self.assertLessEqual(self.peak_concurrent, 3)
 
         # 11. In-flight task cancellation (PROCESSING -> CANCELLED) & worker loop survives for next task
         r_slow = await self.client.post("/api/tasks", json={"url": "https://detail.1688.com/offer/slow-cancel.html", "quote_usd": 18})
@@ -1183,10 +1266,10 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.goto(base_url, wait_until="domcontentloaded")
                     await page.locator("#sse-pill[data-state='connected']").wait_for(state="visible", timeout=5000)
 
-                    # Verify initial quote preview calculates $28.25
+                    # Verify initial quote preview calculates $31.11 (Aliexpress 普货)
                     await page.locator("#preview-quote-usd").wait_for(state="visible")
                     await asyncio.sleep(0.4)
-                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$28.25")
+                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$31.11")
 
                     # Verify weight > 2000g marks aria-invalid=true and clears when valid
                     await page.locator("#weight-val").fill("2500")
@@ -1200,7 +1283,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await asyncio.sleep(0.5)
                     self.assertEqual(await page.locator("#weight-val").get_attribute("aria-invalid"), "false")
                     updated_price = (await page.locator("#preview-quote-usd").inner_text()).strip()
-                    self.assertNotEqual(updated_price, "$28.25")
+                    self.assertNotEqual(updated_price, "$31.11")
                     self.assertTrue(updated_price.startswith("$"))
 
                     # Verify above-the-fold ergonomics: submit button visible without scrolling at 1366x860 & advanced options collapsed

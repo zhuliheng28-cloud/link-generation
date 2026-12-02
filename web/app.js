@@ -128,11 +128,10 @@
 
   function updateSummaryBadges() {
     if (els.advancedSummaryBadge) {
+      const pref = (els.channelPref?.value || "Aliexpress 普货").replace(/^线路:/, "");
       const tpl = els.shippingTemplate.value.trim() || "普货 包邮";
-      const cat = els.akCategory.value.trim() || "自动判断";
-      const shortCat = cat === "自动判断" ? "自动分类" : cat.split("(")[0];
       const m = els.marginPct.value.trim() || "20";
-      els.advancedSummaryBadge.textContent = `${tpl} · ${shortCat} · ${m}%`;
+      els.advancedSummaryBadge.textContent = `${pref} · ${tpl} · ${m}%`;
     }
     if (els.uploadSummaryBadge) {
       const uTpl = els.uploadShippingTemplate.value.trim() || "普货 包邮";
@@ -513,7 +512,8 @@
         const info = await infoRes.json();
         const primaryUrl = info.lan_urls && info.lan_urls.length ? info.lan_urls[0] : window.location.origin;
         state.primaryLanUrl = primaryUrl;
-        els.macEndpointInfo.textContent = `模板：${info.template_name} · UTF-8 无损同步`;
+        const workerTxt = info.max_concurrent_workers ? ` · ${info.max_concurrent_workers} 并发` : "";
+        els.macEndpointInfo.textContent = `模板：${info.template_name}${workerTxt} · UTF-8 无损同步`;
         els.footerLanUrl.textContent = `Mac Hub: ${primaryUrl}`;
 
         populateDatalist(els.shippingDatalist, info.shipping_templates);
@@ -522,6 +522,7 @@
         const missing = [];
         if (info.mabang_configured === false) missing.push("MABANG_COLLECT_URL");
         if (info.ak_configured === false) missing.push("AK_USERNAME / AK_PASSWORD");
+        if (info.ak_frontend_configured === false) missing.push("AK_FRONTEND_EMAIL / AK_FRONTEND_PASSWORD");
         if (missing.length > 0 && els.configBanner && els.configBannerText) {
           els.configBannerText.textContent = `Mac 端 .env 尚未配置 ${missing.join("、")}，算价可正常使用，执行真实采集上架前请先补齐配置。`;
           els.configBanner.hidden = false;
@@ -543,10 +544,11 @@
         if (Array.isArray(cfg.channels)) {
           for (const sel of [els.channelPref, els.uploadChannelPref]) {
             if (!sel) continue;
-            while (sel.options.length > 4) sel.remove(4);
+            sel.querySelectorAll('option[data-dynamic="1"]').forEach((n) => n.remove());
             for (const ch of cfg.channels) {
               const opt = el("option", "", `指定线路: ${ch}`);
               opt.value = `线路:${ch}`;
+              opt.dataset.dynamic = "1";
               sel.appendChild(opt);
             }
           }
@@ -1102,7 +1104,7 @@
             margin_pct: task.margin_pct ?? 20,
             exchange_rate: task.exchange_rate ?? 6.8,
             country: task.country || "巴西",
-            preference: task.preference || "普货最低",
+            preference: task.preference || "Aliexpress 普货",
           }),
         });
         if (res.ok) {

@@ -104,12 +104,12 @@
             <div class="quote-preview" id="live-quote-preview" aria-live="polite">
               <div class="quote-preview-top">
                 <div class="quote-price-col">
-                  <strong class="quote-big" id="preview-quote-usd">$28.25</strong>
-                  <span class="quote-meta mono" id="preview-channel">3CQ-普货 (普货)</span>
+                  <strong class="quote-big" id="preview-quote-usd">$31.11</strong>
+                  <span class="quote-meta mono" id="preview-channel">Aliexpress 普货 (普货线路)</span>
                 </div>
                 <button type="button" id="btn-download-preview-xlsx" class="link-btn">导出报价单</button>
               </div>
-              <div class="quote-sub mono" id="preview-profit">运费 ¥81.00 · 利 ¥36.50</div>
+              <div class="quote-sub mono" id="preview-profit">运费 ¥95.77 · 利 ¥40.19</div>
               <details class="clean-accordion channels-disclosure">
                 <summary>查看全渠道报价对比</summary>
                 <div class="accordion-body">
@@ -141,10 +141,10 @@
           </div>
 
           <!-- Collapsed Secondary Settings (Progressive Disclosure) -->
-          <details id="advanced-options" class="clean-accordion advanced-box">
+              <details id="advanced-options" class="clean-accordion advanced-box">
             <summary>
               <span>高级设置</span>
-              <span id="advanced-summary-badge" class="summary-chip">普货 包邮 · 自动分类 · 20%</span>
+              <span id="advanced-summary-badge" class="summary-chip">Aliexpress 普货 · 普货 包邮 · 20%</span>
             </summary>
             <div class="accordion-body">
               <div class="grid-3">
@@ -167,7 +167,8 @@
               <div class="field">
                 <label for="channel-pref">报价渠道偏好</label>
                 <select id="channel-pref" name="preference">
-                  <option value="普货最低" selected>普货最低报价（推荐）</option>
+                  <option value="Aliexpress 普货" selected>Aliexpress 普货（默认推荐）</option>
+                  <option value="普货最低">普货最低报价</option>
                   <option value="全场最低">全场最低报价</option>
                   <option value="带电最低">含电池最低报价</option>
                   <option value="特货最低">特货最低报价</option>
@@ -245,7 +246,8 @@
                 <div class="field">
                   <label for="upload-channel-pref">默认渠道偏好</label>
                   <select id="upload-channel-pref" name="preference">
-                    <option value="普货最低" selected>普货最低报价（推荐）</option>
+                    <option value="Aliexpress 普货" selected>Aliexpress 普货（默认推荐）</option>
+                    <option value="普货最低">普货最低报价</option>
                     <option value="全场最低">全场最低报价</option>
                     <option value="带电最低">含电池最低报价</option>
                     <option value="特货最低">特货最低报价</option>

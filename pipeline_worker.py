@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
-from ak_publisher import execute_ak_pipeline, infer_ak_category, launch_persistent_browser
+from ak_publisher import execute_ak_pipeline, infer_ak_category, launch_persistent_browser, prepare_slot_session_dir
 from config import load_local_env
 
 load_local_env()
@@ -468,6 +468,17 @@ def format_user_error(exc: Exception) -> str:
     return first_line[:300]
 
 
+_OFFER_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_offer_lock(key: str) -> asyncio.Lock:
+    lock = _OFFER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _OFFER_LOCKS[key] = lock
+    return lock
+
+
 async def execute_mabang_pipeline(
     target_url: str,
     quote_usd: float = 9.99,
@@ -477,17 +488,50 @@ async def execute_mabang_pipeline(
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     task_id: str = "",
+    worker_slot: int = 0,
 ) -> Dict[str, Any]:
     """全自动采集、翻译、编辑并推送马帮商品，随后同步上架至 AK Dropshipping"""
     load_local_env()
     collect_url = (DATA_COLLECT_URL or os.getenv("MABANG_COLLECT_URL", "")).strip()
     if not collect_url:
         raise RuntimeError("未配置马帮数据采集地址：请在 .env 中设置 MABANG_COLLECT_URL")
-    session_dir = os.path.abspath(os.path.expanduser(os.getenv("MABANG_SESSION_DIR") or MABANG_SESSION_DIR))
+    base_session_dir = os.path.abspath(os.path.expanduser(os.getenv("MABANG_SESSION_DIR") or MABANG_SESSION_DIR))
+    session_dir = prepare_slot_session_dir(base_session_dir, worker_slot=worker_slot)
     os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-    os.makedirs(session_dir, exist_ok=True)
 
     offer_id = extract_source_item_id(target_url)
+    dedup_key = offer_id or target_url
+    async with _get_offer_lock(dedup_key):
+        return await _execute_mabang_pipeline_unlocked(
+            target_url=target_url,
+            quote_usd=quote_usd,
+            shipping_template=shipping_template,
+            category=category,
+            headless_mabang=headless_mabang,
+            headless_ak=headless_ak,
+            on_progress=on_progress,
+            task_id=task_id,
+            worker_slot=worker_slot,
+            collect_url=collect_url,
+            session_dir=session_dir,
+            offer_id=offer_id,
+        )
+
+
+async def _execute_mabang_pipeline_unlocked(
+    target_url: str,
+    quote_usd: float,
+    shipping_template: str,
+    category: str,
+    headless_mabang: bool,
+    headless_ak: bool,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]],
+    task_id: str,
+    worker_slot: int,
+    collect_url: str,
+    session_dir: str,
+    offer_id: str,
+) -> Dict[str, Any]:
     target_sku = ""
     target_id = ""
     target_row_text = ""
@@ -544,9 +588,9 @@ async def execute_mabang_pipeline(
             last_nav_err = None
             for nav_try in range(2):
                 try:
-                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=60000)
                     target_frame = None
-                    for _ in range(25):
+                    for _ in range(45):
                         if await _is_mabang_login_page(page):
                             await _attempt_mabang_login(page, collect_url, headless_mabang, on_progress)
                         for f in page.frames:
@@ -558,14 +602,14 @@ async def execute_mabang_pipeline(
                         await asyncio.sleep(1)
 
                     if not target_frame:
-                        raise RuntimeError("无法加载马帮 datagather iframe（请检查马帮登录态）")
+                        raise RuntimeError("无法加载马帮 datagather iframe（请检查马帮登录态或网络延迟）")
 
                     cand_ta = target_frame.locator(
                         'textarea[placeholder*="批量采集商品链接"], textarea[placeholder*="请填写在线商品链接"], textarea'
                     ).first
-                    await cand_ta.wait_for(state="visible", timeout=35000)
+                    await cand_ta.wait_for(state="visible", timeout=45000)
                     collect_btn_ready = target_frame.locator('button:has-text("开始采集")').first
-                    await collect_btn_ready.wait_for(state="visible", timeout=20000)
+                    await collect_btn_ready.wait_for(state="visible", timeout=25000)
                     textarea = cand_ta
                     break
                 except Exception as exc:
@@ -704,26 +748,26 @@ async def execute_mabang_pipeline(
                     except Exception:
                         pass
 
-            for attempt in range(18):
+            for attempt in range(28):
                 await _check_mabang_alerts(target_frame, page, context=context)
-                if await _try_match_row(allow_existing=(attempt >= 10)):
+                if await _try_match_row(allow_existing=(attempt >= 16)):
                     break
 
                 await asyncio.sleep(3)
-                # Refresh full list via '重置筛选条件' every 2 rounds (never lock offer_id in keyword box!)
-                if attempt in (1, 3, 5, 7, 9, 11, 13, 15):
+                # Refresh full list via '重置筛选条件' periodically without locking keyword box
+                if attempt in (1, 4, 7, 10, 13, 16, 19, 22, 25):
                     await _reset_and_refresh_mabang_list()
 
             if not target_row:
                 # Try explicit filter search once, then immediately restore full list if not found
                 if target_sku or offer_id:
                     await _search_mabang_filter(target_sku or offer_id)
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(3)
                     await _check_mabang_alerts(target_frame, page, context=context)
                     await _try_match_row(allow_existing=True)
                 if not target_row:
                     await _reset_and_refresh_mabang_list()
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(3)
                     await _try_match_row(allow_existing=True)
 
             if not target_row:
@@ -740,13 +784,13 @@ async def execute_mabang_pipeline(
             # ---------------------------------------------------------
             await _notify(on_progress, "MABANG_EDIT", "进入商品详情编辑与英文标题翻译...")
             edit_btn = target_row.locator('button:has-text("编辑"), a:has-text("编辑")').first
-            async with context.expect_page(timeout=15000) as new_page_info:
+            async with context.expect_page(timeout=25000) as new_page_info:
                 await edit_btn.click()
             edit_page = await new_page_info.value
             await edit_page.wait_for_load_state("domcontentloaded")
 
             detail_frame = None
-            for _ in range(25):
+            for _ in range(40):
                 for f in edit_page.frames:
                     if "productDetail" in f.url:
                         detail_frame = f
@@ -758,8 +802,8 @@ async def execute_mabang_pipeline(
             if not detail_frame:
                 raise RuntimeError("无法打开商品详情 productDetail iframe")
 
-            await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=30000)
-            await _wait_mabang_idle(detail_frame, timeout_ms=20000, settle_s=2.5)
+            await detail_frame.locator('.el-form-item:has(label:has-text("产品标题"))').wait_for(state="visible", timeout=45000)
+            await _wait_mabang_idle(detail_frame, timeout_ms=25000, settle_s=2.5)
 
             # ---------------------------------------------------------
             # 步骤 4: 标题翻译 (英语)
@@ -915,20 +959,21 @@ async def execute_mabang_pipeline(
                 """() => Array.from(document.querySelectorAll('.el-message, .el-notification, .el-message-box__message'))
                     .map(m => m.innerText.trim()).filter(Boolean)"""
             )
-            await edit_page.screenshot(path=os.path.join(SCREENSHOTS_DIR, "pipeline_final_success.png"))
+            ok_shot = f"pipeline_final_success_{task_id}.png" if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id) else "pipeline_final_success.png"
+            await edit_page.screenshot(path=os.path.join(SCREENSHOTS_DIR, ok_shot))
 
             # ---------------------------------------------------------
             # 步骤 9: 关闭编辑页并返回点击【开发完成】
             # ---------------------------------------------------------
             await edit_page.close()
-            await _wait_mabang_idle(target_frame, timeout_ms=15000, settle_s=3.0)
+            await _wait_mabang_idle(target_frame, timeout_ms=20000, settle_s=3.0)
 
             target_dev_row = all_rows.filter(has_text=main_sku).first
             if await target_dev_row.count() == 0 and target_sku:
                 target_dev_row = all_rows.filter(has_text=target_sku).first
             if await target_dev_row.count() == 0 and offer_id:
                 target_dev_row = all_rows.filter(has_text=offer_id).first
-            await target_dev_row.wait_for(state="visible", timeout=20000)
+            await target_dev_row.wait_for(state="visible", timeout=25000)
 
             dev_btn = target_dev_row.locator('button:has-text("开发完成")').first
             await dev_btn.click()
@@ -939,7 +984,7 @@ async def execute_mabang_pipeline(
                 ok_b = dev_box.first.locator('button:has-text("确定"), button:has-text("确 定")')
                 if await ok_b.count() > 0:
                     await ok_b.first.click()
-                    await _wait_mabang_idle(target_frame, timeout_ms=20000, settle_s=4.0)
+                    await _wait_mabang_idle(target_frame, timeout_ms=25000, settle_s=4.0)
 
             dev_msgs = await target_frame.evaluate(
                 """() => Array.from(document.querySelectorAll('.el-message, .el-notification'))
@@ -980,6 +1025,7 @@ async def execute_mabang_pipeline(
         headless=headless_ak,
         on_progress=on_progress,
         task_id=task_id,
+        worker_slot=worker_slot,
     )
 
     return {

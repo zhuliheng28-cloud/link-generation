@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import threading
 from typing import Any, Awaitable, Callable, Dict, Optional
 from playwright.async_api import async_playwright
 
@@ -24,6 +26,48 @@ async def _notify(on_progress: Optional[Callable[[str, str], Awaitable[None]]], 
             await on_progress(stage, msg)
         except Exception:
             pass
+
+
+_SLOT_SEED_LOCK = threading.Lock()
+
+
+def prepare_slot_session_dir(base_dir: str, worker_slot: int = 0) -> str:
+    """
+    Return an isolated Chromium user_data_dir per concurrent worker slot so parallel browsers
+    never collide on SingletonLock. Non-zero slots inherit cookies/storage from slot 0 when created.
+    """
+    resolved_base = os.path.abspath(os.path.expanduser(base_dir))
+    if worker_slot <= 0:
+        os.makedirs(resolved_base, exist_ok=True)
+        return resolved_base
+
+    slot_dir = f"{resolved_base}_w{worker_slot}"
+    with _SLOT_SEED_LOCK:
+        os.makedirs(slot_dir, exist_ok=True)
+        slot_cookies = os.path.join(slot_dir, "Default", "Cookies")
+        base_default = os.path.join(resolved_base, "Default")
+        if not os.path.exists(slot_cookies) and os.path.isdir(base_default):
+            slot_default = os.path.join(slot_dir, "Default")
+            os.makedirs(slot_default, exist_ok=True)
+            base_state = os.path.join(resolved_base, "Local State")
+            if os.path.isfile(base_state):
+                try:
+                    shutil.copy2(base_state, os.path.join(slot_dir, "Local State"))
+                except Exception:
+                    pass
+            for entry in ("Cookies", "Login Data", "Preferences", "Web Data", "Local Storage", "Session Storage", "Network"):
+                src = os.path.join(base_default, entry)
+                dst = os.path.join(slot_default, entry)
+                if os.path.exists(dst) or not os.path.exists(src):
+                    continue
+                try:
+                    if os.path.isdir(src):
+                        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("*LOCK*", "Singleton*"))
+                    else:
+                        shutil.copy2(src, dst)
+                except Exception:
+                    pass
+    return slot_dir
 
 
 def _clean_locks(session_dir: str) -> None:
@@ -547,7 +591,7 @@ async def _launch_ak_context(p, user_data_dir: str, headless: bool):
     return await launch_persistent_browser(p, user_data_dir, headless)
 
 
-async def _goto_with_retry(page, url: str, timeout: int = 45000, attempts: int = 2) -> None:
+async def _goto_with_retry(page, url: str, timeout: int = 60000, attempts: int = 2) -> None:
     """Navigate with a single retry on transient network/socket timeouts (e.g. Errno 60)."""
     last_exc = None
     for idx in range(attempts):
@@ -561,6 +605,68 @@ async def _goto_with_retry(page, url: str, timeout: int = 45000, attempts: int =
     raise last_exc  # type: ignore[misc]
 
 
+async def _ensure_ak_frontend_logged_in(
+    new_page,
+    product_id: Optional[str] = None,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+) -> None:
+    """
+    Log into https://web.akdropshipping.com via Email login when redirected to /login?redirect=...
+    so product landing pages open cleanly as https://web.akdropshipping.com/akproducts/<id>.
+    """
+    cur_url = (getattr(new_page, "url", "") or "")
+    if "/login" not in cur_url.lower():
+        return
+
+    load_local_env()
+    email = os.getenv("AK_FRONTEND_EMAIL", "").strip()
+    pwd = os.getenv("AK_FRONTEND_PASSWORD", "").strip()
+    if not email or not pwd:
+        return
+
+    await _notify(on_progress, "AK_FRONTEND_LOGIN", "检测到 AK 前台未登录，正在通过邮箱账号自动登录...")
+    target_path = f"/akproducts/{product_id}" if product_id else "/"
+    login_url = f"https://web.akdropshipping.com/login-by-email?redirect={target_path}"
+
+    try:
+        if "/login-by-email" not in cur_url.lower():
+            # Try clicking the Email login button first if already on /login, else navigate directly
+            tip = new_page.locator('.tipWord:has-text("Email login")').locator("..").first
+            if await tip.count() > 0:
+                await tip.click()
+                await asyncio.sleep(1.5)
+            if "/login-by-email" not in (new_page.url or "").lower():
+                await _goto_with_retry(new_page, login_url, timeout=45000)
+                await asyncio.sleep(2.5)
+
+        # IMPORTANT: Do NOT include bare input[type="password"] before placeholder selector
+        # because web.akdropshipping.com puts hidden 8x6px decoy password traps in DOM ahead of the real input!
+        email_inp = new_page.locator('input[placeholder*="business email"]:visible').first
+        pwd_inp = new_page.locator('input[placeholder="Password"]:visible').first
+        login_btn = new_page.locator('button:has-text("Log in"):visible').first
+
+        await email_inp.wait_for(state="visible", timeout=15000)
+        await pwd_inp.wait_for(state="visible", timeout=10000)
+        await email_inp.fill("")
+        await email_inp.fill(email)
+        await pwd_inp.fill("")
+        await pwd_inp.fill(pwd)
+        await asyncio.sleep(0.5)
+        await login_btn.click()
+
+        for _ in range(18):
+            await asyncio.sleep(1)
+            if "/login" not in (new_page.url or "").lower():
+                break
+
+        if product_id and "/login" not in (new_page.url or "").lower():
+            if f"/{product_id}" not in (new_page.url or ""):
+                await _goto_with_retry(new_page, f"https://web.akdropshipping.com/akproducts/{product_id}", timeout=45000)
+                await asyncio.sleep(2.5)
+    except Exception:
+        pass
+
+
 async def execute_ak_pipeline(
     mabang_product_title: str,
     custom_price: str = "9.99",
@@ -570,6 +676,7 @@ async def execute_ak_pipeline(
     headless: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     task_id: str = "",
+    worker_slot: int = 0,
 ) -> Dict[str, Any]:
     """
     全自动执行 AK Dropshipping 后台流程:
@@ -581,9 +688,9 @@ async def execute_ak_pipeline(
     6. 上架商品 -> 点击商品标题获取真实 AK 前台落地页 URL
     """
     price_str = f"{float(custom_price):.2f}"
-    os.makedirs(AK_SESSION_DIR, exist_ok=True)
+    session_dir = prepare_slot_session_dir(AK_SESSION_DIR, worker_slot=worker_slot)
     os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-    _clean_locks(AK_SESSION_DIR)
+    _clean_locks(session_dir)
 
     # Derive title fallback keywords
     title_clean = (mabang_product_title or "").strip()
@@ -602,7 +709,7 @@ async def execute_ak_pipeline(
     search_query = main_sku or (keywords[0][:18] if keywords else "")
 
     async with async_playwright() as p:
-        ctx = await _launch_ak_context(p, AK_SESSION_DIR, headless)
+        ctx = await _launch_ak_context(p, session_dir, headless)
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
@@ -835,7 +942,7 @@ async def execute_ak_pipeline(
                     product_id = m_id2.group(1)
 
             title_link = await _select_online_title_link(online_row, keywords)
-            async with ctx.expect_page(timeout=15000) as new_page_info:
+            async with ctx.expect_page(timeout=20000) as new_page_info:
                 await title_link.click()
             new_page = await new_page_info.value
             await new_page.wait_for_load_state("domcontentloaded")
@@ -844,20 +951,29 @@ async def execute_ak_pipeline(
             if any(src in (target_url or "").lower() for src in ("1688.com", "taobao.com", "tmall.com")):
                 raise RuntimeError(f"点击链接后打开了源站地址而非 AK 前台页面 ({target_url})")
 
-            m_url_id = re.search(r"/akProducts/(\d+)", target_url or "")
+            m_url_id = re.search(r"/akproducts/(\d+)", target_url or "", re.IGNORECASE)
             if m_url_id:
                 product_id = m_url_id.group(1)
 
-            await new_page.screenshot(path=os.path.join(SCREENSHOTS_DIR, "ak_frontend_product.png"))
-            direct_url = f"https://web.akdropshipping.com/akProducts/{product_id}" if product_id else target_url
+            if "/login" in (target_url or "").lower():
+                await _ensure_ak_frontend_logged_in(new_page, product_id=product_id, on_progress=on_progress)
+                target_url = new_page.url or target_url
+                m_url_id2 = re.search(r"/akproducts/(\d+)", target_url or "", re.IGNORECASE)
+                if m_url_id2:
+                    product_id = m_url_id2.group(1)
 
-            await _notify(on_progress, "AK_DONE", f"已生成 AK 链接: {target_url}")
+            shot_name = f"ak_frontend_{task_id}.png" if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id) else "ak_frontend_product.png"
+            await new_page.screenshot(path=os.path.join(SCREENSHOTS_DIR, shot_name))
+            canonical_url = f"https://web.akdropshipping.com/akproducts/{product_id}" if product_id else target_url
+            final_url = canonical_url if product_id else target_url
+
+            await _notify(on_progress, "AK_DONE", f"已生成 AK 链接: {final_url}")
             return {
                 "status": "SUCCESS",
                 "product_id": product_id or "",
                 "price_usd": price_str,
-                "frontend_url": target_url,
-                "direct_product_url": direct_url,
+                "frontend_url": final_url,
+                "direct_product_url": canonical_url,
             }
         except Exception:
             if task_id and re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):

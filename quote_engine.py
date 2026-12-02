@@ -245,9 +245,18 @@ def _match_tier(tiers: List[Dict[str, Any]], weight_g: float) -> Optional[Dict[s
 
 
 def _pick_recommended(rows: List[QuoteRow], preference: str) -> Tuple[QuoteRow, bool]:
-    pref = (preference or "普货最低").strip()
+    pref = (preference or "Aliexpress 普货").strip()
     if not rows:
         raise ValueError("未匹配到任何物流渠道")
+
+    pref_low = re.sub(r"\s+", "", pref.lower())
+    if pref_low in ("aliexpress普货", "ali普货", "速卖通普货"):
+        cand = [r for r in rows if r.channel.strip().lower() == "aliexpress 普货"]
+        if cand:
+            return cand[0], False
+        cand2 = [r for r in rows if "aliexpress" in r.channel.lower() and "普货" in r.channel.lower()]
+        if cand2:
+            return cand2[0], False
 
     if pref in ("全场最低", "最低", "lowest", "cheapest"):
         return rows[0], False
@@ -288,7 +297,7 @@ def calculate_quote(
     exchange_rate: float = 6.8,
     margin_pct: float = 20.0,
     country: str = "巴西",
-    preference: str = "普货最低",
+    preference: str = "Aliexpress 普货",
     template_path: str = DEFAULT_TEMPLATE_PATH,
 ) -> Dict[str, Any]:
     """
@@ -463,7 +472,7 @@ def _read_excel_formula_hyperlinks(file_bytes: bytes, max_r: int, max_c: int) ->
 def _parse_single_template_sheet(
     rows: List[Tuple[Any, ...]],
     fallback_url: str = "",
-    preference: str = "普货最低",
+    preference: str = "Aliexpress 普货",
     shipping_template: str = "普货 包邮",
     category: str = "自动判断",
     hyperlinks_map: Optional[Dict[Tuple[int, int], str]] = None,
@@ -489,7 +498,7 @@ def _parse_single_template_sheet(
     pre_attr = str(cell(3, 10) or "").strip()
 
     found_url = (fallback_url or "").strip() or _extract_first_url_from_sheet(rows, hyperlinks_map=hyperlinks_map)
-    pref_val = (preference or "普货最低").strip() or "普货最低"
+    pref_val = (preference or "Aliexpress 普货").strip() or "Aliexpress 普货"
     ship_val = (shipping_template or "普货 包邮").strip() or "普货 包邮"
     cat_val = (category or "自动判断").strip() or "自动判断"
 
@@ -570,8 +579,16 @@ def _parse_single_template_sheet(
                 item["channel"] = pre_channel or matched_channel["channel"]
                 item["logistics_attr"] = pre_attr or matched_channel["logistics_attr"]
                 item["quote_source"] = "excel_precalculated"
+            elif inputs_match_template_defaults and not matched_channel:
+                # Default sample workbook still caches 3CQ ($28.25) while default preference is Aliexpress 普货
+                item["quote_usd"] = rec["quote_usd"]
+                item["freight_cny"] = rec["freight_cny"]
+                item["profit_cny"] = rec["profit_cny"]
+                item["channel"] = rec["channel"]
+                item["logistics_attr"] = rec["logistics_attr"]
+                item["quote_source"] = "auto_calculated"
             elif matched_channel:
-                # User explicitly requested another preference (e.g. 带电最低) while F3 holds cheapest overall
+                # User explicitly requested another preference (e.g. Aliexpress 普货 or 带电最低) while F3 holds cheapest overall
                 item["quote_usd"] = rec["quote_usd"]
                 item["freight_cny"] = rec["freight_cny"]
                 item["profit_cny"] = rec["profit_cny"]
@@ -657,7 +674,7 @@ def _safe_sheet_text(val: Any) -> str:
 def _parse_tabular_rows(
     rows: List[Tuple[Any, ...]],
     fallback_url: str = "",
-    default_preference: str = "普货最低",
+    default_preference: str = "Aliexpress 普货",
     default_shipping_template: str = "普货 包邮",
     default_category: str = "自动判断",
     hyperlinks_map: Optional[Dict[Tuple[int, int], str]] = None,
@@ -765,7 +782,7 @@ def _parse_tabular_rows(
         raw_rate = _to_float(get_cell(idx_rate))
         rate_val = raw_rate if (raw_rate is not None and raw_rate > 0) else 6.8
         country_val = normalize_country(str(get_cell(idx_country) or "巴西"))
-        pref_val = str(get_cell(idx_pref) or default_preference or "普货最低").strip() or "普货最低"
+        pref_val = str(get_cell(idx_pref) or default_preference or "Aliexpress 普货").strip() or "Aliexpress 普货"
         ship_tpl = str(get_cell(idx_ship_tpl) or default_shipping_template or "普货 包邮").strip() or "普货 包邮"
         cat_val = str(get_cell(idx_cat) or default_category or "自动判断").strip() or "自动判断"
         note_val = str(get_cell(idx_note) or "").strip()
@@ -861,7 +878,7 @@ def parse_uploaded_file(
     filename: str,
     file_bytes: bytes,
     fallback_url: str = "",
-    preference: str = "普货最低",
+    preference: str = "Aliexpress 普货",
     shipping_template: str = "普货 包邮",
     category: str = "自动判断",
 ) -> Dict[str, Any]:
@@ -1009,7 +1026,7 @@ def build_task_quote_workbook(task: Dict[str, Any]) -> openpyxl.Workbook:
                 exchange_rate=rate,
                 margin_pct=margin,
                 country=country,
-                preference=task.get("preference") or "普货最低",
+                preference=task.get("preference") or "Aliexpress 普货",
             )
             channels_rows = list(calc["channels"])
             rec = calc["recommended"]
@@ -1193,11 +1210,11 @@ def generate_batch_template_csv_utf8_bom() -> bytes:
     ])
     writer.writerow([
         "https://detail.1688.com/offer/677369913977.html",
-        "65", "680", "20", "6.8", "巴西", "普货最低", "", "普货 包邮", "自动判断", "按克重和成本自动计算示例"
+        "65", "680", "20", "6.8", "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "按克重和成本自动计算示例"
     ])
     writer.writerow([
         "https://detail.1688.com/offer/897028855732.html",
-        "", "", "", "", "巴西", "普货最低", "19.99", "普货 包邮", "自动判断", "直接填写已算好报价示例"
+        "", "", "", "", "巴西", "Aliexpress 普货", "19.99", "普货 包邮", "自动判断", "直接填写已算好报价示例"
     ])
     return buf.getvalue().encode("utf-8-sig")
 
@@ -1218,11 +1235,11 @@ def generate_batch_template_xlsx_bytes() -> bytes:
         c.font = font
     ws.append([
         "https://detail.1688.com/offer/677369913977.html",
-        65, 680, 20, 6.8, "巴西", "普货最低", "", "普货 包邮", "自动判断", "留空直接报价则按成本和克重自动套用报价表"
+        65, 680, 20, 6.8, "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "留空直接报价则按成本和克重自动套用报价表"
     ])
     ws.append([
         "https://detail.1688.com/offer/897028855732.html",
-        "", "", "", "", "巴西", "普货最低", 19.99, "普货 包邮", "自动判断", "填写直接报价则直接使用该价格"
+        "", "", "", "", "巴西", "Aliexpress 普货", 19.99, "普货 包邮", "自动判断", "填写直接报价则直接使用该价格"
     ])
     ws.column_dimensions["A"].width = 48
     for col in ("B", "C", "D", "E", "F", "G", "H", "I", "J"):

@@ -152,7 +152,7 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
     category = str(raw.get("category") or "自动判断").strip() or "自动判断"
     note = str(raw.get("note") or "").strip()[:300]
     country = str(raw.get("country") or "巴西").strip() or "巴西"
-    preference = str(raw.get("preference") or "普货最低").strip() or "普货最低"
+    preference = str(raw.get("preference") or "Aliexpress 普货").strip() or "Aliexpress 普货"
     exchange_rate = _finite_float(raw.get("exchange_rate") if raw.get("exchange_rate") is not None else 6.8, "汇率")
     if exchange_rate <= 0:
         raise ValueError("汇率必须大于 0")
@@ -268,10 +268,17 @@ KEY_HEADLESS_MABANG = web.AppKey("headless_mabang", bool)
 KEY_HEADLESS_AK = web.AppKey("headless_ak", bool)
 KEY_TASK_QUEUE = web.AppKey("task_queue", asyncio.Queue)
 KEY_SSE_SUBS = web.AppKey("sse_subscribers", set)
-KEY_WORKER_TASK = web.AppKey("worker_task", object)
-KEY_ACTIVE_RUNNERS = web.AppKey("active_runners", dict)
-KEY_CANCELLED_IDS = web.AppKey("cancelled_ids", set)
-KEY_SHUTTING_DOWN = web.AppKey("shutting_down", bool)
+KEY_WORKER_TASKS = web.AppKey("worker_tasks", list)
+KEY_RUNTIME = web.AppKey("runtime", dict)
+KEY_MAX_WORKERS = web.AppKey("max_workers", int)
+
+NON_RETRYABLE_KEYWORDS = ("请在 .env 中设置", "验证码", "滑块", "风控")
+
+
+def is_auto_retryable_error(err_msg: str) -> bool:
+    """Return True for transient timeout/network/DOM glitches that should auto-retry once."""
+    low = (err_msg or "").lower()
+    return not any(k in low for k in NON_RETRYABLE_KEYWORDS)
 
 
 def create_app(
@@ -282,7 +289,9 @@ def create_app(
     headless_ak: bool = True,
     data_dir: Optional[str] = None,
     sync_dist_on_startup: Optional[bool] = None,
+    max_workers: Optional[int] = None,
 ) -> web.Application:
+    load_local_env()
     resolved_data_dir = (
         data_dir
         or (os.path.dirname(os.path.abspath(store.db_path)) if store is not None else DATA_DIR)
@@ -294,6 +303,13 @@ def create_app(
     os.makedirs(quotes_out_dir, exist_ok=True)
 
     should_sync_dist = (port > 0) if sync_dist_on_startup is None else bool(sync_dist_on_startup)
+    if max_workers is not None:
+        worker_count = max(1, min(int(max_workers), 3))
+    else:
+        try:
+            worker_count = max(1, min(int(os.getenv("MAX_CONCURRENT_WORKERS", "3")), 3))
+        except ValueError:
+            worker_count = 3
 
     app = web.Application(
         middlewares=[security_headers_middleware],
@@ -307,12 +323,16 @@ def create_app(
     app[KEY_PORT] = port
     app[KEY_HEADLESS_MABANG] = headless_mabang
     app[KEY_HEADLESS_AK] = headless_ak
+    app[KEY_MAX_WORKERS] = worker_count
     app[KEY_TASK_QUEUE] = asyncio.Queue()
     app[KEY_SSE_SUBS] = set()
-    app[KEY_WORKER_TASK] = None
-    app[KEY_ACTIVE_RUNNERS] = {}
-    app[KEY_CANCELLED_IDS] = set()
-    app[KEY_SHUTTING_DOWN] = False
+    app[KEY_WORKER_TASKS] = []
+    app[KEY_RUNTIME] = {
+        "shutting_down": False,
+        "active_runners": {},
+        "cancelled_ids": set(),
+        "auto_retry_counts": {},
+    }
 
     async def broadcast_event(event_kind: str, task: Dict[str, Any]) -> None:
         subs: Set[asyncio.Queue] = app[KEY_SSE_SUBS]
@@ -326,34 +346,49 @@ def create_app(
         for q in stale:
             subs.discard(q)
 
-    async def background_worker() -> None:
+    async def _requeue_later(task_id: str, delay_s: float = 3.0) -> None:
+        await asyncio.sleep(delay_s)
+        runtime = app[KEY_RUNTIME]
+        if not runtime["shutting_down"] and task_id not in runtime["cancelled_ids"]:
+            await app[KEY_TASK_QUEUE].put(task_id)
+
+    async def background_worker(worker_slot: int) -> None:
         queue: asyncio.Queue = app[KEY_TASK_QUEUE]
-        active_runners: Dict[str, asyncio.Task] = app[KEY_ACTIVE_RUNNERS]
-        cancelled_ids: Set[str] = app[KEY_CANCELLED_IDS]
-        print("[Mac-Terminal] 后台采集与刊登工作协程已启动，等待队列任务...")
+        runtime = app[KEY_RUNTIME]
+        active_runners: Dict[str, asyncio.Task] = runtime["active_runners"]
+        cancelled_ids: Set[str] = runtime["cancelled_ids"]
+        retry_counts: Dict[str, int] = runtime["auto_retry_counts"]
+        print(f"[Mac-Terminal] 并发采集工位 #{worker_slot + 1} 已就绪，等待队列任务...")
         while True:
             task_id = await queue.get()
             runner_task: Optional[asyncio.Task] = None
+            scheduled_auto_retry = False
             try:
                 task = task_store.get_task(task_id)
                 if not task or task["status"] in ("SUCCESS", "CANCELLED") or task_id in cancelled_ids:
                     cancelled_ids.discard(task_id)
                     continue
 
+                attempt_num = retry_counts.get(task_id, 0) + 1
+                start_msg = (
+                    f"[工位#{worker_slot + 1}] 正在启动浏览器执行采集..."
+                    if attempt_num == 1
+                    else f"[工位#{worker_slot + 1}] 正在自动重试第 {attempt_num} 次..."
+                )
                 task = task_store.update_task(
                     task_id,
                     status="PROCESSING",
-                    stage_message="正在启动 Mac 浏览器执行马帮采集...",
+                    stage_message=start_msg,
                     error=None,
                 )
                 if task:
                     await broadcast_event("progress", task)
-                print(f"\n[Mac-Terminal] >>> 开始处理 [{task_id}] 来源:{task['client_name']} 报价:${task['quote_usd']} URL:{task['url']}")
+                print(f"\n[Mac-Terminal] >>> [工位#{worker_slot + 1}] 开始处理 [{task_id}] 来源:{task['client_name']} 报价:${task['quote_usd']} URL:{task['url']}")
 
                 async def on_progress(stage: str, msg: str) -> None:
                     if task_id in cancelled_ids:
                         return
-                    updated = task_store.update_task(task_id, stage_message=f"[{stage}] {msg}")
+                    updated = task_store.update_task(task_id, stage_message=f"[工位#{worker_slot + 1}][{stage}] {msg}")
                     if updated:
                         await broadcast_event("progress", updated)
 
@@ -368,10 +403,11 @@ def create_app(
                 }
                 try:
                     sig = inspect.signature(pipeline_runner)
-                    if "task_id" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if "task_id" in sig.parameters or has_var_kw:
                         runner_kwargs["task_id"] = task_id
+                    if "worker_slot" in sig.parameters or has_var_kw:
+                        runner_kwargs["worker_slot"] = worker_slot
                 except Exception:
                     pass
 
@@ -402,11 +438,12 @@ def create_app(
                 quote_file = safe_path_inside(quotes_out_dir, os.path.join(quotes_out_dir, f"{task_id}.xlsx"))
                 export_task_quote_xlsx(prelim_task, quote_file)
 
+                retry_counts.pop(task_id, None)
                 completed_task = task_store.mark_completed(task_id, result, quote_xlsx_path=quote_file)
                 if completed_task:
                     await broadcast_event("completed", completed_task)
                     ak_url = completed_task.get("ak_frontend_url") or completed_task.get("ak_direct_url")
-                    print(f"[Mac-Terminal] [OK] 任务完成 [{task_id}] SKU={completed_task.get('main_sku')} AK链接={ak_url}")
+                    print(f"[Mac-Terminal] [OK] [工位#{worker_slot + 1}] 任务完成 [{task_id}] SKU={completed_task.get('main_sku')} AK链接={ak_url}")
 
             except asyncio.CancelledError:
                 if runner_task is not None and not runner_task.done():
@@ -415,8 +452,9 @@ def create_app(
                         await runner_task
                     except BaseException:
                         pass
-                if not app[KEY_SHUTTING_DOWN] and task_id in cancelled_ids:
+                if not runtime["shutting_down"] and task_id in cancelled_ids:
                     cancelled_ids.discard(task_id)
+                    retry_counts.pop(task_id, None)
                     print(f"[Mac-Terminal] [CANCELLED] 任务 [{task_id}] 已手动取消")
                     cancelled_task = task_store.update_task(
                         task_id,
@@ -431,6 +469,7 @@ def create_app(
             except Exception as exc:
                 if task_id in cancelled_ids:
                     cancelled_ids.discard(task_id)
+                    retry_counts.pop(task_id, None)
                     cancelled_task = task_store.update_task(
                         task_id,
                         status="CANCELLED",
@@ -440,7 +479,25 @@ def create_app(
                     if cancelled_task:
                         await broadcast_event("cancelled", cancelled_task)
                     continue
+
                 err_msg = format_user_error(exc)
+                cur_retries = retry_counts.get(task_id, 0)
+                if cur_retries < 1 and is_auto_retryable_error(err_msg):
+                    retry_counts[task_id] = cur_retries + 1
+                    scheduled_auto_retry = True
+                    print(f"[Mac-Terminal] [AUTO-RETRY] [工位#{worker_slot + 1}] 任务 [{task_id}] 首次异常({err_msg})，3秒后自动重试一次...")
+                    requeued = task_store.update_task(
+                        task_id,
+                        status="QUEUED",
+                        stage_message="首次执行遇到卡顿，系统自动重试一次 (第 2/2 次)...",
+                        error=None,
+                    )
+                    if requeued:
+                        await broadcast_event("progress", requeued)
+                    asyncio.create_task(_requeue_later(task_id, delay_s=1.0 if port == 0 else 3.0))
+                    continue
+
+                retry_counts.pop(task_id, None)
                 print(f"[Mac-Terminal] [ERR] 任务 [{task_id}] 异常: {err_msg}")
                 failed_task = task_store.update_task(
                     task_id,
@@ -452,7 +509,8 @@ def create_app(
                     await broadcast_event("failed", failed_task)
             finally:
                 active_runners.pop(task_id, None)
-                cancelled_ids.discard(task_id)
+                if not scheduled_auto_retry:
+                    cancelled_ids.discard(task_id)
                 queue.task_done()
 
     async def on_startup(the_app: web.Application) -> None:
@@ -466,12 +524,13 @@ def create_app(
                 sync_dist_client_dir(f"http://{primary_ip}:{the_app[KEY_PORT]}")
             except Exception as e:
                 print(f"[!] 初始化 Windows 分发包提示: {e}")
-        the_app[KEY_WORKER_TASK] = asyncio.create_task(background_worker())
+        the_app[KEY_WORKER_TASKS].extend(
+            asyncio.create_task(background_worker(slot)) for slot in range(the_app[KEY_MAX_WORKERS])
+        )
 
     async def on_shutdown(the_app: web.Application) -> None:
-        the_app[KEY_SHUTTING_DOWN] = True
-        wt = the_app.get(KEY_WORKER_TASK)
-        if wt:
+        the_app[KEY_RUNTIME]["shutting_down"] = True
+        for wt in list(the_app[KEY_WORKER_TASKS]):
             wt.cancel()
             try:
                 await wt
@@ -526,6 +585,9 @@ def create_app(
             "request_host": request.host,
             "mabang_configured": bool(os.getenv("MABANG_COLLECT_URL", "").strip()),
             "ak_configured": bool(os.getenv("AK_USERNAME", "").strip() and os.getenv("AK_PASSWORD", "").strip()),
+            "ak_frontend_configured": bool(os.getenv("AK_FRONTEND_EMAIL", "").strip() and os.getenv("AK_FRONTEND_PASSWORD", "").strip()),
+            "max_concurrent_workers": app[KEY_MAX_WORKERS],
+            "default_preference": "Aliexpress 普货",
             "shipping_templates": AK_SHIPPING_TEMPLATES,
             "category_presets": AK_CATEGORY_PRESETS,
         })
@@ -549,7 +611,7 @@ def create_app(
                 exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
                 margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
                 country=str(body.get("country") or "巴西"),
-                preference=str(body.get("preference") or "普货最低"),
+                preference=str(body.get("preference") or "Aliexpress 普货"),
             )
             return json_utf8(result)
         except KeyError as e:
@@ -584,7 +646,7 @@ def create_app(
                     exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
                     margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
                     country=str(body.get("country") or "巴西"),
-                    preference=str(body.get("preference") or "普货最低"),
+                    preference=str(body.get("preference") or "Aliexpress 普货"),
                 )
                 rec = calc["recommended"]
                 inp = calc["input"]
@@ -625,7 +687,7 @@ def create_app(
             raw_filename = ""
             original_filename = ""
             fallback_url = ""
-            preference = "普货最低"
+            preference = "Aliexpress 普货"
             shipping_template = "普货 包邮"
             category = "自动判断"
             while True:
@@ -739,7 +801,8 @@ def create_app(
             return json_utf8({"error": "未找到任务"}, status=404)
         if task["status"] == "PROCESSING":
             return json_utf8({"error": "任务正在执行中，无需重复提交"}, status=409)
-        app[KEY_CANCELLED_IDS].discard(task_id)
+        app[KEY_RUNTIME]["cancelled_ids"].discard(task_id)
+        app[KEY_RUNTIME]["auto_retry_counts"].pop(task_id, None)
         updated = task_store.requeue_task(task_id)
         await app[KEY_TASK_QUEUE].put(task_id)
         if updated:
@@ -756,8 +819,9 @@ def create_app(
         if task["status"] not in ("QUEUED", "PROCESSING"):
             return json_utf8({"error": "当前任务状态无需取消"}, status=409)
 
-        app[KEY_CANCELLED_IDS].add(task_id)
-        runner = app[KEY_ACTIVE_RUNNERS].get(task_id)
+        runtime = app[KEY_RUNTIME]
+        runtime["cancelled_ids"].add(task_id)
+        runner = runtime["active_runners"].get(task_id)
         msg = "正在取消任务并关闭采集窗口..." if runner is not None else "已手动取消任务"
         updated = task_store.update_task(task_id, status="CANCELLED", stage_message=msg, error=None)
         if runner is not None and not runner.done():
