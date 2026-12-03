@@ -19,6 +19,15 @@ DEFAULT_DB_PATH = os.path.join(BASE_DIR, "data", "pipeline.db")
 ALLOWED_UPDATE_FIELDS = {
     "status",
     "stage_message",
+    "cost_cny",
+    "source_cost_cny",
+    "domestic_shipping_cny",
+    "quote_usd",
+    "freight_cny",
+    "profit_cny",
+    "channel",
+    "logistics_attr",
+    "quote_source",
     "main_sku",
     "translated_title",
     "product_image",
@@ -63,6 +72,8 @@ class TaskStore:
                     exchange_rate REAL NOT NULL DEFAULT 6.8,
                     margin_pct REAL NOT NULL DEFAULT 20.0,
                     cost_cny REAL,
+                    source_cost_cny REAL,
+                    domestic_shipping_cny REAL NOT NULL DEFAULT 0.0,
                     weight_g REAL,
                     weight_kg REAL,
                     preference TEXT NOT NULL DEFAULT 'Aliexpress 普货',
@@ -98,6 +109,8 @@ class TaskStore:
                 row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
             }
             for col_name, col_def in (
+                ("source_cost_cny", "REAL"),
+                ("domestic_shipping_cny", "REAL NOT NULL DEFAULT 0.0"),
                 ("product_image", "TEXT NOT NULL DEFAULT ''"),
                 ("product_title", "TEXT NOT NULL DEFAULT ''"),
                 ("thumbnail_file", "TEXT NOT NULL DEFAULT ''"),
@@ -140,11 +153,11 @@ class TaskStore:
                 """
                 INSERT INTO tasks (
                     task_id, client_name, url, platform, country, exchange_rate, margin_pct,
-                    cost_cny, weight_g, weight_kg, preference, quote_usd, freight_cny, profit_cny,
+                    cost_cny, source_cost_cny, domestic_shipping_cny, weight_g, weight_kg, preference, quote_usd, freight_cny, profit_cny,
                     channel, logistics_attr, quote_source, shipping_template, category, note,
                     product_image, product_title, thumbnail_file,
                     status, stage_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -155,10 +168,12 @@ class TaskStore:
                     float(payload.get("exchange_rate") or 6.8),
                     float(payload["margin_pct"]) if payload.get("margin_pct") is not None else 20.0,
                     float(payload["cost_cny"]) if payload.get("cost_cny") is not None else None,
+                    float(payload["source_cost_cny"]) if payload.get("source_cost_cny") is not None else None,
+                    float(payload.get("domestic_shipping_cny") or 0.0),
                     float(payload["weight_g"]) if payload.get("weight_g") is not None else None,
                     float(payload["weight_kg"]) if payload.get("weight_kg") is not None else None,
                     str(payload.get("preference") or "Aliexpress 普货"),
-                    round(float(payload["quote_usd"]), 2),
+                    round(float(payload.get("quote_usd") or 0.0), 2),
                     float(payload["freight_cny"]) if payload.get("freight_cny") is not None else None,
                     float(payload["profit_cny"]) if payload.get("profit_cny") is not None else None,
                     str(payload.get("channel") or ""),

@@ -298,6 +298,16 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
         weight_raw = raw.get("weight_kg")
         weight_unit = "kg"
 
+    auto_source_cost = bool(raw.get("auto_source_cost")) or str(raw.get("quote_mode") or "").strip().lower() == "auto_source"
+    raw_express = raw.get("domestic_shipping_cny")
+    if raw_express is not None and str(raw_express).strip() != "":
+        domestic_shipping_cny = round(_finite_float(raw_express, "国内快递费"), 2)
+        if not (0 <= domestic_shipping_cny <= 500):
+            raise ValueError("国内快递费必须在 0 ~ 500 元之间")
+    else:
+        domestic_shipping_cny = 3.0 if auto_source_cost else 0.0
+
+    source_cost_cny: Optional[float] = None
     direct_quote = raw.get("quote_usd")
     if direct_quote is not None and str(direct_quote).strip() != "":
         quote_usd = round(_finite_float(direct_quote, "报价($)"), 2)
@@ -322,10 +332,38 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
         channel = str(raw.get("channel") or "已算好报价")
         logistics_attr = str(raw.get("logistics_attr") or preference)
         quote_source = str(raw.get("quote_source") or "direct_quote")
+    elif auto_source_cost and (cost_raw is None or str(cost_raw).strip() == ""):
+        if weight_raw is None or str(weight_raw).strip() == "":
+            raise ValueError("自动获取1688价格模式请填写产品重量")
+        # Validate weight/country/channel upfront so invalid requests fail immediately with 400
+        preview_calc = calculate_quote(
+            cost_cny=0.0,
+            weight_value=_finite_float(weight_raw, "重量"),
+            weight_unit=weight_unit,
+            exchange_rate=exchange_rate,
+            margin_pct=margin_pct,
+            country=country,
+            preference=preference,
+        )
+        rec = preview_calc["recommended"]
+        inp = preview_calc["input"]
+        cost_cny = None
+        quote_usd = 0.0
+        freight_cny = rec["freight_cny"]
+        profit_cny = None
+        channel = rec["channel"]
+        logistics_attr = rec["logistics_attr"]
+        weight_g = inp["weight_g"]
+        weight_kg = inp["weight_kg"]
+        country = inp["country"]
+        quote_source = "auto_1688_pending"
     else:
         if cost_raw is None or weight_raw is None or str(cost_raw).strip() == "" or str(weight_raw).strip() == "":
             raise ValueError("请提供已算好的报价($)，或提供产品成本(CNY)与产品重量以便自动套用报价表计算")
-        cost_cny = _finite_float(cost_raw, "成本")
+        base_cost = _finite_float(cost_raw, "成本")
+        cost_cny = round(base_cost + domestic_shipping_cny, 2)
+        if domestic_shipping_cny > 0:
+            source_cost_cny = round(base_cost, 2)
         calc = calculate_quote(
             cost_cny=cost_cny,
             weight_value=_finite_float(weight_raw, "重量"),
@@ -355,6 +393,8 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
         "exchange_rate": exchange_rate,
         "margin_pct": margin_pct,
         "cost_cny": cost_cny,
+        "source_cost_cny": source_cost_cny,
+        "domestic_shipping_cny": domestic_shipping_cny,
         "weight_g": weight_g,
         "weight_kg": weight_kg,
         "preference": preference,
@@ -582,7 +622,8 @@ def create_app(
                 )
                 if task:
                     await broadcast_event("progress", task)
-                print(f"\n[Mac-Terminal] >>> [工位#{worker_slot + 1}] 开始处理 [{task_id}] 来源:{task['client_name']} 报价:${task['quote_usd']} URL:{task['url']}")
+                quote_disp = f"${task['quote_usd']}" if float(task.get("quote_usd") or 0) > 0 else f"待取1688价(+¥{task.get('domestic_shipping_cny', 0):g})"
+                print(f"\n[Mac-Terminal] >>> [工位#{worker_slot + 1}] 开始处理 [{task_id}] 来源:{task['client_name']} 报价:{quote_disp} URL:{task['url']}")
 
                 async def on_progress(stage: str, msg: str) -> None:
                     if task_id in cancelled_ids:
@@ -601,9 +642,52 @@ def create_app(
                         emit_sse=True,
                     )
 
+                async def on_source_cost(source_price_cny: float) -> Optional[float]:
+                    if task_id in cancelled_ids:
+                        return None
+                    cur_t = task_store.get_task(task_id) or task
+                    if cur_t.get("weight_g") is None:
+                        return None
+                    src_cost = round(float(source_price_cny), 2)
+                    if not math.isfinite(src_cost) or src_cost <= 0:
+                        return None
+                    express_fee = round(float(cur_t.get("domestic_shipping_cny") or 0.0), 2)
+                    total_cost = round(src_cost + express_fee, 2)
+                    calc = calculate_quote(
+                        cost_cny=total_cost,
+                        weight_value=float(cur_t["weight_g"]),
+                        weight_unit="g",
+                        exchange_rate=float(cur_t.get("exchange_rate") or 6.8),
+                        margin_pct=float(cur_t.get("margin_pct") if cur_t.get("margin_pct") is not None else 20.0),
+                        country=str(cur_t.get("country") or "巴西"),
+                        preference=str(cur_t.get("preference") or "Aliexpress 普货"),
+                    )
+                    rec = calc["recommended"]
+                    fee_txt = f" + 快递 ¥{express_fee:g}" if express_fee > 0 else ""
+                    updated = task_store.update_task(
+                        task_id,
+                        source_cost_cny=src_cost,
+                        cost_cny=total_cost,
+                        quote_usd=rec["quote_usd"],
+                        freight_cny=rec["freight_cny"],
+                        profit_cny=rec["profit_cny"],
+                        channel=rec["channel"],
+                        logistics_attr=rec["logistics_attr"],
+                        quote_source="auto_1688_calculated",
+                        stage_message=f"[工位#{worker_slot + 1}][PRICE] 1688 进货价 ¥{src_cost:g}{fee_txt} → 报价 ${rec['quote_usd']:.2f}",
+                    )
+                    if updated:
+                        await broadcast_event("progress", updated)
+                    print(f"[Mac-Terminal] [PRICE] [工位#{worker_slot + 1}] 任务 [{task_id}] 1688原价 ¥{src_cost:g}{fee_txt} = ¥{total_cost:g} → 售价 ${rec['quote_usd']:.2f} ({rec['channel']})")
+                    return float(rec["quote_usd"])
+
+                auto_fetch_cost = (
+                    task.get("quote_source") == "auto_1688_pending"
+                    or (float(task.get("quote_usd") or 0) <= 0 and task.get("cost_cny") is None)
+                )
                 runner_kwargs: Dict[str, Any] = {
                     "target_url": task["url"],
-                    "quote_usd": float(task["quote_usd"]),
+                    "quote_usd": float(task.get("quote_usd") or 0.0),
                     "shipping_template": task.get("shipping_template") or "普货 包邮",
                     "category": task.get("category") or "自动判断",
                     "headless_mabang": app[KEY_HEADLESS_MABANG],
@@ -619,8 +703,12 @@ def create_app(
                         runner_kwargs["worker_slot"] = worker_slot
                     if "weight_g" in sig.parameters or has_var_kw:
                         runner_kwargs["weight_g"] = float(task["weight_g"]) if task.get("weight_g") is not None else None
+                    if "auto_fetch_cost" in sig.parameters or has_var_kw:
+                        runner_kwargs["auto_fetch_cost"] = auto_fetch_cost
                     if "on_metadata" in sig.parameters or has_var_kw:
                         runner_kwargs["on_metadata"] = on_metadata
+                    if "on_source_cost" in sig.parameters or has_var_kw:
+                        runner_kwargs["on_source_cost"] = on_source_cost
                 except Exception:
                     pass
 
@@ -647,6 +735,13 @@ def create_app(
                     meta_task = await _apply_task_metadata(task_id, img_url=final_img, title=final_title, emit_sse=False)
                     if meta_task:
                         task = meta_task
+
+                # Refresh task after any on_source_cost / on_metadata updates before exporting quote workbook
+                if auto_fetch_cost and result.get("source_cost_cny") is not None:
+                    cur_check = task_store.get_task(task_id) or task
+                    if float(cur_check.get("quote_usd") or 0) <= 0:
+                        await on_source_cost(float(result["source_cost_cny"]))
+                task = task_store.get_task(task_id) or task
 
                 # Save filled quote workbook (.xlsx)
                 prelim_task = dict(task)

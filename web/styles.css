@@ -410,11 +410,11 @@ textarea {
   gap: 0.3rem;
 }
 
-/* Quote Mode Pill Switch */
+/* Quote Mode Switch */
 .mode-switch {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.4rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.32rem;
   border: 0;
   padding: 0;
   margin: 0 0 0.68rem;
@@ -424,26 +424,73 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
-  padding: 0.42rem 0.5rem;
+  gap: 0.25rem;
+  padding: 0.38rem 0.28rem;
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--bg-subtle);
-  font-size: 0.79rem;
-  font-weight: 600;
+  font-size: 0.75rem;
+  font-weight: 500;
   color: var(--text-secondary);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .pill-radio:has(input:checked) {
-  border-color: #93c5fd;
-  background: var(--accent-soft);
+  border-color: var(--accent);
+  background: var(--bg-surface);
   color: var(--accent);
+  font-weight: 600;
 }
 
 .pill-radio input {
   accent-color: var(--accent);
   margin: 0;
+}
+
+.fee-group {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.22rem;
+}
+
+.fee-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 38px;
+  padding: 0.2rem 0.15rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.fee-pill input {
+  position: absolute;
+  opacity: 0;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+
+.fee-pill:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.fee-pill:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* Calculation & Live Quote Strip */

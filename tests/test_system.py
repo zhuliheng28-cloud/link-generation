@@ -761,6 +761,20 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertEqual(await page.evaluate("() => window.__priceBatch"), "31.11")
                 self.assertEqual(await page.evaluate("() => window.__weightBatch"), "680")
 
+                # Verify 1688 costPrice & multi-variant cost extraction helpers
+                self.assertEqual(
+                    pipeline_worker.extract_item_cost_cny({"price": "0.00", "defaultPrice": "57.00", "costPrice": "57.00"}),
+                    57.0,
+                )
+                self.assertEqual(
+                    pipeline_worker.extract_item_cost_cny({"price": "19.92", "defaultPrice": "0.00", "costPrice": "0"}),
+                    19.92,
+                )
+                self.assertIsNone(pipeline_worker.extract_item_cost_cny({"price": "0.00", "costPrice": ""}))
+                self.assertEqual(pipeline_worker.pick_safe_variant_cost_cny(25.0, ["25", "32.5", "45"]), 45.0)
+                self.assertEqual(pipeline_worker.pick_safe_variant_cost_cny(57.0, []), 57.0)
+                self.assertIsNone(pipeline_worker.pick_safe_variant_cost_cny(None, ["", "0"]))
+
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""
                     <!doctype html><html><body>
@@ -972,9 +986,11 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             shipping_template="普货 包邮",
             category="Reading Glasses",
             weight_g=None,
+            auto_fetch_cost=False,
             headless_mabang=False,
             headless_ak=True,
             on_progress=None,
+            on_source_cost=None,
             worker_slot=0,
         ):
             self.seen_weights[target_url] = weight_g
@@ -997,16 +1013,22 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
                 if "fail-always" in target_url and not self.unblock_fail_always:
                     self.fail_always_calls += 1
                     raise RuntimeError("模拟持续网络超时")
+                resolved_price = float(quote_usd or 0.0)
+                if auto_fetch_cost and on_source_cost is not None:
+                    got = await on_source_cost(60.0)
+                    if got:
+                        resolved_price = float(got)
                 if on_progress:
                     await on_progress("MABANG_COLLECT", "测试采集入库中")
                 await asyncio.sleep(0.05)
                 return {
                     "main_sku": "LHJ888666",
                     "translated_title": "Test Product Title",
+                    "source_cost_cny": 60.0 if auto_fetch_cost else None,
                     "ak_result": {
                         "status": "SUCCESS",
                         "product_id": "998877",
-                        "price_usd": f"{float(quote_usd):.2f}",
+                        "price_usd": f"{resolved_price:.2f}",
                         "frontend_url": "https://web.akdropshipping.com/akproducts/998877",
                         "direct_product_url": "https://web.akdropshipping.com/akproducts/998877",
                     },
@@ -1230,6 +1252,48 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         # Verify weight_g=680.0 was forwarded to pipeline_runner for AK batch weight update
         self.assertEqual(self.seen_weights.get("https://item.taobao.com/item.htm?id=776655"), 680.0)
 
+        # Verify 1688 auto-fetch cost mode + domestic express fee (+5 -> 60+5=65 -> $31.11, default +3)
+        r_auto1688 = await self.client.post(
+            "/api/tasks",
+            json={
+                "url": "https://detail.1688.com/offer/auto-price-5yuan.html",
+                "auto_source_cost": True,
+                "domestic_shipping_cny": 5,
+                "weight_value": 680,
+                "weight_unit": "g",
+            },
+        )
+        self.assertEqual(r_auto1688.status, 200)
+        auto_created = (await r_auto1688.json())["task"]
+        self.assertEqual(auto_created["quote_source"], "auto_1688_pending")
+        self.assertEqual(auto_created["domestic_shipping_cny"], 5.0)
+        auto_tid = auto_created["task_id"]
+        for _ in range(40):
+            auto_cur = await (await self.client.get(f"/api/tasks/{auto_tid}")).json()
+            if auto_cur["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(auto_cur["status"], "SUCCESS")
+        self.assertEqual(auto_cur["source_cost_cny"], 60.0)
+        self.assertEqual(auto_cur["domestic_shipping_cny"], 5.0)
+        self.assertEqual(auto_cur["cost_cny"], 65.0)
+        self.assertEqual(auto_cur["quote_usd"], 31.11)
+        self.assertEqual(auto_cur["quote_source"], "auto_1688_calculated")
+        r_auto_xlsx = await self.client.get(f"/api/tasks/{auto_tid}/quote.xlsx")
+        self.assertEqual(r_auto_xlsx.status, 200)
+        wb_auto = openpyxl.load_workbook(io.BytesIO(await r_auto_xlsx.read()))
+        self.assertAlmostEqual(float(wb_auto["Sheet1"]["F3"].value), 31.1097, places=3)
+        wb_auto.close()
+
+        # Verify default domestic express fee is 3.0 when omitted in auto_source_cost mode
+        prep_def = server.prepare_task_payload({
+            "url": "https://detail.1688.com/offer/default-3yuan.html",
+            "auto_source_cost": True,
+            "weight_value": 500,
+        })
+        self.assertEqual(prep_def["domestic_shipping_cny"], 3.0)
+        self.assertEqual(prep_def["quote_source"], "auto_1688_pending")
+
         # Missing screenshot & missing thumbnail return 404 cleanly; SSRF & Fake-IP VPN host rules
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
@@ -1329,16 +1393,22 @@ class PlaywrightWebUITests(unittest.TestCase):
                             "product_image": f"http://127.0.0.1:{port_ref['port']}/test-assets/1688-cover.png",
                             "product_title": "1688 极简银饰戒指",
                         })
+                    resolved_q = float(kwargs.get("quote_usd") or 0.0)
+                    if kwargs.get("auto_fetch_cost") and kwargs.get("on_source_cost"):
+                        got_q = await kwargs["on_source_cost"](62.0)
+                        if got_q:
+                            resolved_q = float(got_q)
                     if kwargs.get("on_progress"):
                         await kwargs["on_progress"]("AK_DONE", "完成")
                     await asyncio.sleep(0.1)
                     return {
                         "main_sku": "LHJ999111",
                         "translated_title": "UI Verified Product",
+                        "source_cost_cny": 62.0 if kwargs.get("auto_fetch_cost") else None,
                         "ak_result": {
                             "status": "SUCCESS",
                             "product_id": "889900",
-                            "price_usd": f"{float(kwargs['quote_usd']):.2f}",
+                            "price_usd": f"{resolved_q:.2f}",
                             "frontend_url": "https://web.akdropshipping.com/akProducts/889900",
                             "direct_product_url": "https://web.akdropshipping.com/akProducts/889900",
                         },
@@ -1380,8 +1450,21 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.goto(base_url, wait_until="domcontentloaded")
                     await page.locator("#sse-pill[data-state='connected']").wait_for(state="visible", timeout=5000)
 
-                    # Verify initial quote preview calculates $31.11 (Aliexpress 普货)
+                    # Verify default mode is 1688 auto-price with +3 express fee, and fee switch updates preview
                     await page.locator("#preview-quote-usd").wait_for(state="visible")
+                    await asyncio.sleep(0.4)
+                    self.assertTrue(await page.locator('input[name="quote_mode"][value="auto_source"]').is_checked())
+                    self.assertTrue(await page.locator('input[name="express_fee"][value="3"]').is_checked())
+                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "自动取价")
+                    self.assertIn("+¥3", await page.locator("#preview-profit").inner_text())
+                    await page.locator('.fee-pill:has-text("+5元")').click()
+                    await asyncio.sleep(0.3)
+                    self.assertIn("+¥5", await page.locator("#preview-profit").inner_text())
+                    await page.locator('.fee-pill:has-text("+3元")').click()
+                    await asyncio.sleep(0.2)
+
+                    # Switch to manual cost mode and verify live quote calculates $31.11 (Aliexpress 普货)
+                    await page.locator('input[name="quote_mode"][value="auto"]').check()
                     await asyncio.sleep(0.4)
                     self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$31.11")
 
@@ -1515,18 +1598,23 @@ class PlaywrightWebUITests(unittest.TestCase):
                     mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
                     self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
 
-                    # Restore desktop viewport, customize device name, submit cover-test URL, verify 1688 thumbnail, owner badge & owner filter
+                    # Restore desktop viewport, test default 1688 auto-price (+3 express fee -> 62+3=65 -> $31.11) + thumbnail + owner filter
                     await page.set_viewport_size({"width": 1366, "height": 860})
                     await page.locator("#tab-manual").click()
+                    await page.locator('input[name="quote_mode"][value="auto_source"]').check()
+                    await page.locator("#weight-val").fill("680")
                     await page.locator("#device-name-input").fill("小王-Win")
                     await page.locator("#device-name-input").dispatch_event("change")
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/cover-test-9988.html")
                     await page.locator("#btn-submit-manual").click()
                     thumb_img = page.locator("#tasks-tbody img.task-thumb-img").first
                     await thumb_img.wait_for(state="visible", timeout=6000)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.4)
                     self.assertTrue(await thumb_img.evaluate("img => img.complete && img.naturalWidth > 0"))
-                    self.assertIn("1688 极简银饰戒指", await page.locator("#tasks-tbody").inner_text())
+                    tbody_text = await page.locator("#tasks-tbody").inner_text()
+                    self.assertIn("1688 极简银饰戒指", tbody_text)
+                    self.assertIn("¥62+¥3", tbody_text)
+                    self.assertIn("$31.11", tbody_text)
                     self.assertIn("小王-Win", await page.locator("#tasks-tbody .owner-tag.is-mine").first.inner_text())
 
                     # Verify owner filter isolates current device's tasks cleanly

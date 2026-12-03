@@ -67,20 +67,46 @@
           <fieldset class="mode-switch">
             <legend class="visually-hidden">报价方式</legend>
             <label class="pill-radio">
-              <input type="radio" name="quote_mode" value="auto" checked>
-              <span>成本+克重自动算价</span>
+              <input type="radio" name="quote_mode" value="auto_source" checked>
+              <span>1688自动取价</span>
+            </label>
+            <label class="pill-radio">
+              <input type="radio" name="quote_mode" value="auto">
+              <span>手动填成本</span>
             </label>
             <label class="pill-radio">
               <input type="radio" name="quote_mode" value="direct">
-              <span>直接填美元报价</span>
+              <span>直接填美元</span>
             </label>
           </fieldset>
 
           <div id="auto-calc-section" class="calc-box">
             <div class="grid-2">
-              <div class="field">
+              <div class="field" id="express-fee-field">
+                <label>国内快递费 <span class="label-note">加到进货价</span></label>
+                <div class="fee-group" role="radiogroup" aria-label="国内快递费">
+                  <label class="fee-pill">
+                    <input type="radio" name="express_fee" value="3" checked>
+                    <span>+3元</span>
+                  </label>
+                  <label class="fee-pill">
+                    <input type="radio" name="express_fee" value="5">
+                    <span>+5元</span>
+                  </label>
+                  <label class="fee-pill">
+                    <input type="radio" name="express_fee" value="10">
+                    <span>+10元</span>
+                  </label>
+                  <label class="fee-pill">
+                    <input type="radio" name="express_fee" value="0">
+                    <span>0元</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field" id="cost-cny-field" hidden>
                 <label for="cost-cny">进货成本 (¥)</label>
-                <input type="text" inputmode="decimal" id="cost-cny" name="cost_cny" value="65" required pattern="^\d+(\.\d{1,4})?$" data-error="cost-error">
+                <input type="text" inputmode="decimal" id="cost-cny" name="cost_cny" value="65" pattern="^\d+(\.\d{1,4})?$" data-error="cost-error">
                 <div id="cost-error" class="error-msg">请输入非负数字（如 65）。</div>
               </div>
 
@@ -101,12 +127,12 @@
             <div class="quote-preview" id="live-quote-preview" aria-live="polite">
               <div class="quote-preview-top">
                 <div class="quote-price-col">
-                  <strong class="quote-big" id="preview-quote-usd">$31.11</strong>
+                  <strong class="quote-big" id="preview-quote-usd">自动取价</strong>
                   <span class="quote-meta mono" id="preview-channel">Aliexpress 普货 (普货线路)</span>
                 </div>
-                <button type="button" id="btn-download-preview-xlsx" class="link-btn">导出报价单</button>
+                <button type="button" id="btn-download-preview-xlsx" class="link-btn" hidden>导出报价单</button>
               </div>
-              <div class="quote-sub mono" id="preview-profit">运费 ¥95.77 · 利 ¥40.19</div>
+              <div class="quote-sub mono" id="preview-profit">国际运费 ¥95.77 · 国内快递 +¥3（按1688价自动算）</div>
               <details class="clean-accordion channels-disclosure">
                 <summary>查看其他线路报价</summary>
                 <div class="accordion-body">

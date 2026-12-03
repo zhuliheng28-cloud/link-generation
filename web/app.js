@@ -37,6 +37,8 @@
     sourceUrls: document.getElementById("source-urls"),
     autoCalcSection: document.getElementById("auto-calc-section"),
     directQuoteSection: document.getElementById("direct-quote-section"),
+    expressFeeField: document.getElementById("express-fee-field"),
+    costCnyField: document.getElementById("cost-cny-field"),
     costCny: document.getElementById("cost-cny"),
     weightVal: document.getElementById("weight-val"),
     weightUnit: document.getElementById("weight-unit"),
@@ -414,20 +416,47 @@
     els.panelUpload.hidden = isManual;
   }
 
+  function getSelectedQuoteMode() {
+    return els.manualForm.querySelector('input[name="quote_mode"]:checked')?.value || "auto_source";
+  }
+
+  function getSelectedExpressFee() {
+    const raw = els.manualForm.querySelector('input[name="express_fee"]:checked')?.value;
+    const val = parseFloat(raw);
+    return Number.isFinite(val) && val >= 0 ? val : 3;
+  }
+
   function updateQuoteModeVisibility() {
-    const selected = els.manualForm.querySelector('input[name="quote_mode"]:checked')?.value || "auto";
-    const isAuto = selected === "auto";
-    els.autoCalcSection.hidden = !isAuto;
-    els.directQuoteSection.hidden = isAuto;
-    els.costCny.required = isAuto;
-    els.weightVal.required = isAuto;
-    els.directPrice.required = !isAuto;
+    const mode = getSelectedQuoteMode();
+    const isDirect = mode === "direct";
+    const isAutoSource = mode === "auto_source";
+    const isManualCost = mode === "auto";
+
+    els.autoCalcSection.hidden = isDirect;
+    els.directQuoteSection.hidden = !isDirect;
+    if (els.expressFeeField) els.expressFeeField.hidden = !isAutoSource;
+    if (els.costCnyField) els.costCnyField.hidden = !isManualCost;
+    if (els.btnDownloadPreviewXlsx) els.btnDownloadPreviewXlsx.hidden = isAutoSource;
+
+    els.costCny.required = isManualCost;
+    els.weightVal.required = !isDirect;
+    els.directPrice.required = isDirect;
+
     els.autoCalcSection.querySelectorAll("input, select").forEach((ctrl) => {
-      ctrl.disabled = !isAuto;
+      if (isDirect) {
+        ctrl.disabled = true;
+      } else if (ctrl === els.costCny) {
+        ctrl.disabled = !isManualCost;
+      } else if (ctrl.name === "express_fee") {
+        ctrl.disabled = !isAutoSource;
+      } else {
+        ctrl.disabled = false;
+      }
     });
     els.directQuoteSection.querySelectorAll("input, select").forEach((ctrl) => {
-      ctrl.disabled = isAuto;
+      ctrl.disabled = !isDirect;
     });
+    refreshLiveQuote();
   }
 
   function updateWeightHint() {
@@ -447,7 +476,10 @@
   async function refreshLiveQuote() {
     updateWeightHint();
     updateSummaryBadges();
-    const cost = parseFloat(els.costCny.value);
+    const mode = getSelectedQuoteMode();
+    if (mode === "direct") return;
+    const isAutoSource = mode === "auto_source";
+    const cost = isAutoSource ? 0 : parseFloat(els.costCny.value);
     const weight = parseFloat(els.weightVal.value);
     const margin = parseFloat(els.marginPct.value);
     const rate = parseFloat(els.exchangeRate.value);
@@ -479,9 +511,15 @@
       }
       state.latestQuoteCalc = data;
       const rec = data.recommended;
-      els.previewQuoteUsd.textContent = `$${Number(rec.quote_usd).toFixed(2)}`;
       els.previewChannel.textContent = `${rec.channel} (${rec.logistics_attr})`;
-      els.previewProfit.textContent = `运费 ¥${Number(rec.freight_cny).toFixed(2)} · 利 ¥${Number(rec.profit_cny).toFixed(2)}`;
+      if (isAutoSource) {
+        const fee = getSelectedExpressFee();
+        els.previewQuoteUsd.textContent = "自动取价";
+        els.previewProfit.textContent = `国际运费 ¥${Number(rec.freight_cny).toFixed(2)} · 国内快递 +¥${fee}（按1688价自动算）`;
+      } else {
+        els.previewQuoteUsd.textContent = `$${Number(rec.quote_usd).toFixed(2)}`;
+        els.previewProfit.textContent = `运费 ¥${Number(rec.freight_cny).toFixed(2)} · 利 ¥${Number(rec.profit_cny).toFixed(2)}`;
+      }
 
       const frag = document.createDocumentFragment();
       for (const ch of data.channels) {
@@ -492,8 +530,8 @@
         tr.appendChild(el("td", "", ch.channel));
         tr.appendChild(el("td", "", ch.logistics_attr));
         tr.appendChild(el("td", "mono", Number(ch.freight_cny).toFixed(2)));
-        tr.appendChild(el("td", "mono", Number(ch.quote_usd).toFixed(2)));
-        tr.appendChild(el("td", "mono", Number(ch.profit_cny).toFixed(2)));
+        tr.appendChild(el("td", "mono", isAutoSource ? "-" : Number(ch.quote_usd).toFixed(2)));
+        tr.appendChild(el("td", "mono", isAutoSource ? "-" : Number(ch.profit_cny).toFixed(2)));
         frag.appendChild(tr);
       }
       els.previewChannelsBody.replaceChildren(frag);
@@ -607,7 +645,7 @@
       return;
     }
 
-    const mode = els.manualForm.querySelector('input[name="quote_mode"]:checked')?.value || "auto";
+    const mode = getSelectedQuoteMode();
     const clientName = getCurrentDeviceName();
     persistClientName(clientName);
     const shippingTpl = els.shippingTemplate.value.trim() || "普货 包邮";
@@ -629,6 +667,22 @@
           directItem.weight_unit = "g";
         }
         return directItem;
+      }
+      if (mode === "auto_source") {
+        return {
+          url,
+          auto_source_cost: true,
+          domestic_shipping_cny: getSelectedExpressFee(),
+          weight_value: parseFloat(els.weightVal.value),
+          weight_unit: els.weightUnit.value,
+          margin_pct: parseFloat(els.marginPct.value || "20"),
+          exchange_rate: parseFloat(els.exchangeRate.value || "6.8"),
+          country: els.countrySelect.value,
+          preference: els.channelPref.value,
+          shipping_template: shippingTpl,
+          category,
+          note,
+        };
       }
       return {
         url,
@@ -1073,9 +1127,20 @@
       // Col 2: Quote + Cost/Weight + Channel
       const tdQuote = el("td", "mono");
       tdQuote.dataset.label = "报价";
-      tdQuote.appendChild(el("div", "quote-cell-price", `$${Number(t.quote_usd).toFixed(2)}`));
-      if (t.cost_cny != null && t.weight_g != null) {
+      const isPendingPrice = t.quote_source === "auto_1688_pending" && !(Number(t.quote_usd) > 0);
+      tdQuote.appendChild(el("div", "quote-cell-price", isPendingPrice ? "待取1688价" : `$${Number(t.quote_usd).toFixed(2)}`));
+      if (isPendingPrice) {
+        const feeVal = Number(t.domestic_shipping_cny || 0);
+        const wTxt = t.weight_g != null ? `${Number(t.weight_g).toFixed(0)}g` : "-";
+        tdQuote.appendChild(el("span", "sub-meta", `快递+¥${feeVal} · ${wTxt}`));
+      } else if (t.source_cost_cny != null && t.weight_g != null) {
+        const feeVal = Number(t.domestic_shipping_cny || 0);
+        const costTxt = feeVal > 0 ? `¥${Number(t.source_cost_cny)}+¥${feeVal}` : `¥${Number(t.source_cost_cny)}`;
+        tdQuote.appendChild(el("span", "sub-meta", `${costTxt} · ${Number(t.weight_g).toFixed(0)}g`));
+      } else if (t.cost_cny != null && t.weight_g != null) {
         tdQuote.appendChild(el("span", "sub-meta", `¥${Number(t.cost_cny).toFixed(0)} · ${Number(t.weight_g).toFixed(0)}g`));
+      } else if (t.weight_g != null) {
+        tdQuote.appendChild(el("span", "sub-meta", `直接报价 · ${Number(t.weight_g).toFixed(0)}g`));
       } else {
         tdQuote.appendChild(el("span", "sub-meta", "直接报价"));
       }
@@ -1206,11 +1271,25 @@
     }
 
     const grid = el("dl", "detail-grid");
+    const isPendingPrice = task.quote_source === "auto_1688_pending" && !(Number(task.quote_usd) > 0);
+    let costWeightText = "直接报价";
+    if (task.source_cost_cny != null && task.weight_g != null) {
+      const fee = Number(task.domestic_shipping_cny || 0);
+      costWeightText = fee > 0
+        ? `1688 ¥${task.source_cost_cny} + 快递 ¥${fee} = ¥${task.cost_cny} / ${task.weight_g}g`
+        : `1688 ¥${task.source_cost_cny} / ${task.weight_g}g`;
+    } else if (task.cost_cny != null && task.weight_g != null) {
+      costWeightText = `¥${task.cost_cny} / ${task.weight_g}g`;
+    } else if (isPendingPrice && task.weight_g != null) {
+      costWeightText = `待取1688价 + 快递 ¥${Number(task.domestic_shipping_cny || 0)} / ${task.weight_g}g`;
+    } else if (task.weight_g != null) {
+      costWeightText = `直接报价 / ${task.weight_g}g`;
+    }
     const pairs = [
-      ["提交终端", task.client_name || "-", false],
+      ["提交设备", task.client_name || "-", false],
       ["状态", `${statusLabel(task.status)} · ${task.stage_message || ""}`, false],
-      ["报价 ($)", `$${Number(task.quote_usd).toFixed(2)}`, false],
-      ["成本 / 克重", task.cost_cny != null ? `¥${task.cost_cny} / ${task.weight_g}g` : "直接报价", false],
+      ["报价 ($)", isPendingPrice ? "待获取 1688 价格" : `$${Number(task.quote_usd).toFixed(2)}`, false],
+      ["成本 / 克重", costWeightText, false],
       ["选定渠道", task.channel ? `${task.channel} (${task.logistics_attr || ""})` : "-", false],
       ["运费模板 / 分类", `${task.shipping_template || "-"} · ${task.category || "自动判断"}`, false],
       ["主 SKU", task.main_sku || "未生成", false],
@@ -1486,6 +1565,9 @@
 
     els.manualForm.querySelectorAll('input[name="quote_mode"]').forEach((r) => {
       r.addEventListener("change", updateQuoteModeVisibility);
+    });
+    els.manualForm.querySelectorAll('input[name="express_fee"]').forEach((r) => {
+      r.addEventListener("change", refreshLiveQuote);
     });
 
     [
