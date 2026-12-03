@@ -554,6 +554,172 @@ def parse_mabang_variant_rows(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, 
     return parsed
 
 
+_MABANG_DOM_PAGE_SCRAPE_JS = """() => {
+    for (const tbl of document.querySelectorAll('.el-table')) {
+        const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
+        const cIdx = ths.findIndex(h => h.includes('成本价'));
+        if (cIdx === -1) continue;
+        const picIdx = ths.findIndex(h => h.includes('属性图'));
+        const skuIdx = ths.findIndex(h => h.toLowerCase().includes('sku编号') || h.toUpperCase().includes('SKU'));
+        const attrIndices = [];
+        if (picIdx !== -1 && skuIdx !== -1 && skuIdx > picIdx) {
+            for (let i = picIdx + 1; i < skuIdx; i++) attrIndices.push(i);
+        }
+        const rows = [];
+        for (const row of tbl.querySelectorAll('.el-table__body-wrapper .el-table__row')) {
+            const tds = Array.from(row.querySelectorAll('td'));
+            const cTd = tds[cIdx];
+            if (!cTd) continue;
+            const cInp = cTd.querySelector('input');
+            const cost_raw = (cInp ? cInp.value : (cTd.innerText || '')).trim();
+            let sku = '';
+            if (skuIdx >= 0 && tds[skuIdx]) {
+                const sInp = tds[skuIdx].querySelector('input');
+                sku = (sInp ? sInp.value : (tds[skuIdx].innerText || '')).trim();
+            }
+            const attrs = attrIndices.map(ci => {
+                const td = tds[ci];
+                if (!td) return '';
+                const aInp = td.querySelector('input');
+                return (aInp ? aInp.value : (td.innerText || '')).trim();
+            }).filter(Boolean);
+            rows.push({sku, attrs, cost_raw});
+        }
+        let pg = null;
+        let anc = tbl.parentElement;
+        for (let d = 0; d < 6 && anc; d++, anc = anc.parentElement) {
+            const cand = anc.querySelector('.el-pagination');
+            if (cand) { pg = cand; break; }
+        }
+        const nextBtn = pg ? pg.querySelector('.btn-next') : null;
+        const hasNext = !!(nextBtn && !nextBtn.disabled && !nextBtn.classList.contains('is-disabled') && nextBtn.getAttribute('disabled') === null);
+        return {rows, hasNext};
+    }
+    return {rows: [], hasNext: false};
+}"""
+
+
+async def extract_all_mabang_variants(detail_frame) -> List[Dict[str, Any]]:
+    """
+    Extract ALL multi-variant rows from Mabang '多属性信息' even when the table is
+    client-side paginated (default 10 rows/page):
+      1) Primary: read the unpaginated Vue reactive array `productForm.productPropert`.
+      2) Fallback: walk all `.el-pagination` pages via `.btn-next` and collect every page.
+    """
+    # Tier 1: Direct unpaginated Vue data source (`productForm.productPropert`)
+    try:
+        vue_raw = await detail_frame.evaluate(
+            """() => {
+                for (const tbl of document.querySelectorAll('.el-table')) {
+                    const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
+                    if (!ths.some(h => h.includes('成本价'))) continue;
+                    let cur = tbl.__vue__;
+                    let depth = 0;
+                    while (cur && depth < 15) {
+                        const pf = cur.productForm || (cur.$data && cur.$data.productForm);
+                        if (pf && Array.isArray(pf.productPropert) && pf.productPropert.length > 0) {
+                            return pf.productPropert.map(item => {
+                                const sku = String((item && item.sku) || '').trim();
+                                let attrs = [];
+                                if (item && Array.isArray(item.property) && item.property.length > 0) {
+                                    attrs = item.property
+                                        .map(p => String((p && (p.propertyValue ?? p.value)) ?? '').trim())
+                                        .filter(Boolean);
+                                } else if (item && item.propertyLabel) {
+                                    attrs = String(item.propertyLabel)
+                                        .split('||')
+                                        .map(s => s.trim())
+                                        .filter(Boolean);
+                                }
+                                const rawPrice = (item && item.price !== undefined && item.price !== null && String(item.price).trim() !== '')
+                                    ? item.price
+                                    : ((item && item.costPrice) ?? '');
+                                return {sku, attrs, cost_raw: String(rawPrice).trim()};
+                            });
+                        }
+                        cur = cur.$parent;
+                        depth++;
+                    }
+                }
+                return [];
+            }"""
+        )
+        vue_parsed = parse_mabang_variant_rows(vue_raw)
+        if vue_parsed:
+            return vue_parsed
+    except Exception:
+        pass
+
+    # Tier 2: Walk `.el-pagination` pages across the multi-variant table
+    collected: List[Dict[str, Any]] = []
+    seen_sigs = set()
+    walked_pages = 0
+    for _page_idx in range(50):
+        page_res = await detail_frame.evaluate(_MABANG_DOM_PAGE_SCRAPE_JS)
+        page_rows = (page_res or {}).get("rows") or []
+        page_sig = tuple(
+            (r.get("sku") or "", tuple(r.get("attrs") or []), r.get("cost_raw") or "")
+            for r in page_rows
+        )
+        if not page_rows or page_sig in seen_sigs:
+            break
+        seen_sigs.add(page_sig)
+        collected.extend(page_rows)
+        if not (page_res or {}).get("hasNext"):
+            break
+        clicked = await detail_frame.evaluate(
+            """() => {
+                for (const tbl of document.querySelectorAll('.el-table')) {
+                    const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
+                    if (!ths.some(h => h.includes('成本价'))) continue;
+                    let anc = tbl.parentElement;
+                    for (let d = 0; d < 6 && anc; d++, anc = anc.parentElement) {
+                        const pg = anc.querySelector('.el-pagination');
+                        if (pg) {
+                            const btn = pg.querySelector('.btn-next');
+                            if (btn && !btn.disabled && !btn.classList.contains('is-disabled')) {
+                                btn.click();
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                }
+                return false;
+            }"""
+        )
+        if not clicked:
+            break
+        walked_pages += 1
+        await asyncio.sleep(0.35)
+
+    # Restore page 1 if we paginated forward
+    if walked_pages > 0:
+        try:
+            await detail_frame.evaluate(
+                """() => {
+                    for (const tbl of document.querySelectorAll('.el-table')) {
+                        const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
+                        if (!ths.some(h => h.includes('成本价'))) continue;
+                        let anc = tbl.parentElement;
+                        for (let d = 0; d < 6 && anc; d++, anc = anc.parentElement) {
+                            const pg = anc.querySelector('.el-pagination');
+                            if (pg) {
+                                const firstLi = pg.querySelector('.el-pager li');
+                                if (firstLi) firstLi.click();
+                                return;
+                            }
+                        }
+                    }
+                }"""
+            )
+            await asyncio.sleep(0.3)
+        except Exception:
+            pass
+
+    return parse_mabang_variant_rows(collected)
+
+
 def extract_item_cover_and_title(item: Optional[Dict[str, Any]]) -> Tuple[str, str]:
     """Extract the first product image URL (e.g. 1688 picurl) and Chinese title from a Mabang item dict."""
     if not isinstance(item, dict):
@@ -1020,24 +1186,8 @@ async def _execute_mabang_pipeline_unlocked(
                 await asyncio.sleep(2.5)
                 if auto_fetch_cost:
                     try:
-                        variant_costs = await detail_frame.evaluate(
-                            """() => {
-                                const costs = [];
-                                for (const tbl of document.querySelectorAll('.el-table')) {
-                                    const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
-                                    const cIdx = ths.findIndex(h => h.includes('成本价'));
-                                    if (cIdx === -1) continue;
-                                    for (const row of tbl.querySelectorAll('.el-table__body-wrapper .el-table__row')) {
-                                        const td = row.querySelectorAll('td')[cIdx];
-                                        if (!td) continue;
-                                        const inp = td.querySelector('input');
-                                        const raw = inp ? inp.value : (td.innerText || '');
-                                        if (raw && raw.trim()) costs.push(raw.trim());
-                                    }
-                                }
-                                return costs;
-                            }"""
-                        )
+                        early_variants = await extract_all_mabang_variants(detail_frame)
+                        variant_costs = [str(v["cost_cny"]) for v in early_variants]
                         refined_cost = pick_safe_variant_cost_cny(extracted_source_cost, variant_costs)
                         if refined_cost is not None and refined_cost != extracted_source_cost:
                             extracted_source_cost = refined_cost
@@ -1129,47 +1279,10 @@ async def _execute_mabang_pipeline_unlocked(
             await click_and_confirm("英文标题")
             await asyncio.sleep(2.5)
 
-            # 按变体提取翻译后的属性、生成的 SKU 编号与各自 1688 成本价，支持不同规格分开算价
+            # 按变体提取全部规格（跨分页完整数组）翻译后的属性、生成的 SKU 编号与各自 1688 成本价
             if auto_fetch_cost:
                 try:
-                    raw_variant_rows = await detail_frame.evaluate(
-                        """() => {
-                            const out = [];
-                            for (const tbl of document.querySelectorAll('.el-table')) {
-                                const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
-                                const cIdx = ths.findIndex(h => h.includes('成本价'));
-                                if (cIdx === -1) continue;
-                                const picIdx = ths.findIndex(h => h.includes('属性图'));
-                                const skuIdx = ths.findIndex(h => h.toLowerCase().includes('sku编号') || h.toUpperCase().includes('SKU'));
-                                const attrIndices = [];
-                                if (picIdx !== -1 && skuIdx !== -1 && skuIdx > picIdx) {
-                                    for (let i = picIdx + 1; i < skuIdx; i++) attrIndices.push(i);
-                                }
-                                for (const row of tbl.querySelectorAll('.el-table__body-wrapper .el-table__row')) {
-                                    const tds = Array.from(row.querySelectorAll('td'));
-                                    const cTd = tds[cIdx];
-                                    if (!cTd) continue;
-                                    const cInp = cTd.querySelector('input');
-                                    const cost_raw = (cInp ? cInp.value : (cTd.innerText || '')).trim();
-                                    let sku = '';
-                                    if (skuIdx >= 0 && tds[skuIdx]) {
-                                        const sInp = tds[skuIdx].querySelector('input');
-                                        sku = (sInp ? sInp.value : (tds[skuIdx].innerText || '')).trim();
-                                    }
-                                    const attrs = attrIndices.map(ci => {
-                                        const td = tds[ci];
-                                        if (!td) return '';
-                                        const aInp = td.querySelector('input');
-                                        return (aInp ? aInp.value : (td.innerText || '')).trim();
-                                    }).filter(Boolean);
-                                    out.push({sku, attrs, cost_raw});
-                                }
-                                if (out.length > 0) break;
-                            }
-                            return out;
-                        }"""
-                    )
-                    parsed_variants = parse_mabang_variant_rows(raw_variant_rows)
+                    parsed_variants = await extract_all_mabang_variants(detail_frame)
                     if parsed_variants:
                         extracted_source_cost = max(v["cost_cny"] for v in parsed_variants)
                         if on_variant_costs is not None:

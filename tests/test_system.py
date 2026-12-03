@@ -859,9 +859,77 @@ class PipelineHelpersTests(unittest.TestCase):
                 vp_full = vp_partial + [{"sku": "SB1-Red-3XL", "attrs": ["Red", "3XL"], "quote_usd": 24.10}]
                 res_full = await ak_publisher.apply_ak_variant_prices(page, vp_full, fallback_price_str="31.11")
                 self.assertEqual(res_full["matched_rows"], 4)
+                self.assertEqual(res_full["mismatched_rows"], 0)
                 self.assertEqual(res_full["seed_price"], "24.10")
                 self.assertEqual(res_full["updated_rows"], 1)
                 self.assertEqual(res_full["readback_values"], ["24.10", "24.10", "31.11", "24.10"])
+
+                # Regression test for 30-variant Mabang paginated table (5 colors x 6 sizes = 30 rows, 10/page):
+                # Tier 1 (Vue productForm.productPropert holds all 30 while DOM only shows 10)
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <div class="mb-wrap">
+                        <div class="el-table" id="mb-tbl">
+                          <div class="el-table__header"><table><thead><tr>
+                            <th>属性图</th><th>Color</th><th>Size</th><th>sku编号</th><th>成本价(RMB)</th>
+                          </tr></thead></table></div>
+                          <div class="el-table__body-wrapper"><table><tbody id="mb-body"></tbody></table></div>
+                        </div>
+                        <div class="el-pagination">
+                          <ul class="el-pager"><li class="active">1</li><li>2</li><li>3</li></ul>
+                          <button type="button" class="btn-next">&gt;</button>
+                        </div>
+                      </div>
+                      <script>
+                        const colors = ['Grey', 'Red', 'Red #2', 'Blue', 'Yellow'];
+                        const sizes = [
+                          ['50*80cm', 23.2], ['60*90cm', 31.32], ['80*120cm', 55.68],
+                          ['90*120cm', 62.64], ['90*150cm', 78.3], ['120*180cm', 125.28]
+                        ];
+                        window.__all30 = [];
+                        for (const c of colors) {
+                          for (const [s, p] of sizes) {
+                            window.__all30.push({
+                              sku: 'VEDH994601-' + c + '-' + s,
+                              price: p,
+                              propertyLabel: c + '||' + s,
+                              property: [{propertyName: 'Color', propertyValue: c}, {propertyName: 'Size', propertyValue: s}]
+                            });
+                          }
+                        }
+                        let curPage = 1;
+                        function renderPage(pg) {
+                          curPage = pg;
+                          const tb = document.getElementById('mb-body');
+                          tb.innerHTML = '';
+                          const slice = window.__all30.slice((pg - 1) * 10, pg * 10);
+                          for (const it of slice) {
+                            const tr = document.createElement('tr');
+                            tr.className = 'el-table__row';
+                            tr.innerHTML = '<td></td><td>' + it.property[0].propertyValue + '</td><td>' + it.property[1].propertyValue + '</td><td><input value="' + it.sku + '"></td><td><input value="' + it.price + '"></td>';
+                            tb.appendChild(tr);
+                          }
+                          document.querySelector('.btn-next').disabled = (curPage >= 3);
+                        }
+                        document.querySelector('.btn-next').addEventListener('click', () => { if (curPage < 3) renderPage(curPage + 1); });
+                        document.querySelector('.el-pager li').addEventListener('click', () => renderPage(1));
+                        renderPage(1);
+                        document.getElementById('mb-tbl').__vue__ = { $parent: { productForm: { productPropert: window.__all30 } } };
+                      </script>
+                    </body></html>
+                """)
+                all_via_vue = await pipeline_worker.extract_all_mabang_variants(page)
+                self.assertEqual(len(all_via_vue), 30)
+                self.assertEqual({v["attrs"][0] for v in all_via_vue}, {"Grey", "Red", "Red #2", "Blue", "Yellow"})
+                self.assertEqual(max(v["cost_cny"] for v in all_via_vue), 125.28)
+                self.assertEqual(min(v["cost_cny"] for v in all_via_vue), 23.2)
+
+                # Tier 2 (DOM pagination fallback when Vue __vue__ is absent: walks all 3 pages -> 30 rows)
+                await page.evaluate("() => { delete document.getElementById('mb-tbl').__vue__; }")
+                all_via_pages = await pipeline_worker.extract_all_mabang_variants(page)
+                self.assertEqual(len(all_via_pages), 30)
+                self.assertEqual({v["attrs"][0] for v in all_via_pages}, {"Grey", "Red", "Red #2", "Blue", "Yellow"})
+                self.assertEqual(len({v["sku"] for v in all_via_pages}), 30)
 
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""

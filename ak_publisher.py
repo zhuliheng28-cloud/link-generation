@@ -997,10 +997,7 @@ async def apply_ak_variant_prices(
     if await table_loc.count() == 0:
         table_loc = page.locator("table.arco-table-element").first
 
-    updated_rows = 0
-    for r_idx, target_p in sorted(row_targets.items()):
-        if has_batch_input and target_p == seed_price:
-            continue
+    async def _fill_row_price(r_idx: int, target_p: str) -> bool:
         row_price_inp = (
             table_loc.locator("tbody tr")
             .nth(r_idx)
@@ -1010,44 +1007,76 @@ async def apply_ak_variant_prices(
             .first
         )
         if await row_price_inp.count() == 0:
-            continue
+            return False
         await row_price_inp.scroll_into_view_if_needed()
         await row_price_inp.click()
         await row_price_inp.fill("")
         await row_price_inp.fill(target_p)
         await row_price_inp.press("Tab")
-        updated_rows += 1
+        return True
+
+    updated_rows = 0
+    for r_idx, target_p in sorted(row_targets.items()):
+        if has_batch_input and target_p == seed_price:
+            continue
+        if await _fill_row_price(r_idx, target_p):
+            updated_rows += 1
+
+    async def _readback_prices() -> List[str]:
+        return await page.evaluate(
+            """(pIdx) => {
+                const pane = document.querySelector('.arco-tabs-content-item-active') || document.body;
+                const tbl = pane.querySelector('table.arco-table-element') || document.querySelector('table.arco-table-element');
+                if (!tbl) return [];
+                return Array.from(tbl.querySelectorAll('tbody tr')).map(tr => {
+                    const td = tr.querySelectorAll('td')[pIdx];
+                    if (!td) return '';
+                    const inp = td.querySelector('input');
+                    return inp ? (inp.value || '').trim() : (td.innerText || '').trim();
+                });
+            }""",
+            price_col_idx,
+        ) or []
+
+    def _price_matches(actual: str, expected: str) -> bool:
+        try:
+            return abs(float(actual) - float(expected)) <= 0.005
+        except (TypeError, ValueError):
+            return False
 
     await asyncio.sleep(0.8)
-    # Read back all row prices from DOM to verify distinct per-variant values took effect
-    readback_vals = await page.evaluate(
-        """(pIdx) => {
-            const pane = document.querySelector('.arco-tabs-content-item-active') || document.body;
-            const tbl = pane.querySelector('table.arco-table-element') || document.querySelector('table.arco-table-element');
-            if (!tbl) return [];
-            return Array.from(tbl.querySelectorAll('tbody tr')).map(tr => {
-                const td = tr.querySelectorAll('td')[pIdx];
-                if (!td) return '';
-                const inp = td.querySelector('input');
-                return inp ? (inp.value || '').trim() : (td.innerText || '').trim();
-            });
-        }""",
-        price_col_idx,
+    readback_vals = await _readback_prices()
+
+    # Verify every matched row took effect; automatically retry any mismatched row once
+    retry_indices = [
+        r_idx for r_idx, target_p in sorted(row_targets.items())
+        if r_idx < len(readback_vals) and not _price_matches(readback_vals[r_idx], target_p)
+    ]
+    if retry_indices:
+        for r_idx in retry_indices:
+            await _fill_row_price(r_idx, row_targets[r_idx])
+        await asyncio.sleep(0.6)
+        readback_vals = await _readback_prices()
+
+    mismatched_rows = sum(
+        1 for r_idx, target_p in row_targets.items()
+        if r_idx >= len(readback_vals) or not _price_matches(readback_vals[r_idx], target_p)
     )
-    verified_distinct = sorted({v for v in (readback_vals or []) if v})
+    verified_distinct = sorted({f"{float(v):.2f}" for v in readback_vals if v and re.match(r"^\d+(?:\.\d+)?$", v)})
     await _notify(
         on_progress,
         "AK_PRICE",
-        f"已完成多规格分价：共 {total_rows} 个规格，匹配 {len(row_targets)} 个，逐行写入 {updated_rows} 个差异价 ({', '.join('$' + x for x in verified_distinct[:5])})",
+        f"已完成多规格分价：共 {total_rows} 个规格，匹配 {len(row_targets)} 个，逐行写入 {updated_rows} 个差异价 ({', '.join('$' + x for x in verified_distinct[:6])})",
     )
     return {
         "mode": "per_variant",
         "total_rows": total_rows,
         "matched_rows": len(row_targets),
         "updated_rows": updated_rows,
+        "mismatched_rows": mismatched_rows,
         "seed_price": seed_price,
         "distinct_prices": verified_distinct or distinct_target,
-        "readback_values": readback_vals[:20],
+        "readback_values": readback_vals[:200],
     }
 
 
@@ -1234,17 +1263,19 @@ async def execute_ak_pipeline(
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
+            # 先批量更新重量(g)，再执行多规格分价，确保价格回读校验反映提交前最终状态
+            if weight_str:
+                weight_inp = page.locator('input[placeholder="重量"]').first
+                if await weight_inp.count() > 0:
+                    await _batch_set_ak_param(page, "重量", weight_str)
+                    await _notify(on_progress, "AK_PRICE", f"已批量设置 AK 重量为 {weight_str}g")
+
             pricing_summary = await apply_ak_variant_prices(
                 page,
                 variant_prices=variant_prices,
                 fallback_price_str=price_str,
                 on_progress=on_progress,
             )
-            if weight_str:
-                weight_inp = page.locator('input[placeholder="重量"]').first
-                if await weight_inp.count() > 0:
-                    await _batch_set_ak_param(page, "重量", weight_str)
-                    await _notify(on_progress, "AK_PRICE", f"已批量设置 AK 重量为 {weight_str}g")
 
             await page.mouse.move(720, 450)
             for _ in range(10):
