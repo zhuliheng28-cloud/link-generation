@@ -122,7 +122,8 @@ class TaskStore:
             d["result"] = None
         thumb = os.path.basename(str(d.get("thumbnail_file") or "").strip())
         d["thumbnail_file"] = thumb
-        d["thumbnail_url"] = f"/api/tasks/{d['task_id']}/thumbnail" if thumb else ""
+        has_img = bool(thumb or str(d.get("product_image") or "").strip())
+        d["thumbnail_url"] = f"/api/tasks/{d['task_id']}/thumbnail" if has_img else ""
         return d
 
     def create_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:

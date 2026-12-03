@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>采集报价工作台 · Mac 中央节点</title>
+  <title>采集报价工作台</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -11,13 +11,6 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-block">
-        <div class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
-            <path d="M2 17l10 5 10-5"></path>
-            <path d="M2 12l10 5 10-5"></path>
-          </svg>
-        </div>
         <h1>采集报价工作台</h1>
         <div class="connection-pill" id="sse-pill" data-state="connecting">
           <span class="pulse-dot" aria-hidden="true"></span>
@@ -26,8 +19,12 @@
       </div>
 
       <div class="topbar-actions">
+        <div class="device-identity">
+          <label for="device-name-input" class="device-identity-label">当前设备</label>
+          <input type="text" id="device-name-input" class="device-name-input" value="Win-Workstation" maxlength="32" placeholder="输入姓名或设备名" autocorrect="off" autocapitalize="none" spellcheck="false" title="修改当前设备或使用人名称，提交任务会自动带上">
+        </div>
         <button type="button" id="btn-tools-menu" class="btn btn-secondary btn-sm" popovertarget="tools-popover">
-          模板与导出 ▾
+          模板 / 导出 ▾
         </button>
         <div id="tools-popover" popover="auto" class="tools-popover">
           <a class="popover-item" href="/api/template/quote.xlsm" download="新报价表20230504(3).xlsm">下载原版报价表 (.xlsm)</a>
@@ -36,9 +33,9 @@
           <a class="popover-item" href="/api/export/results.csv" download="AK上架结果汇总_UTF8.csv">导出结果 CSV (UTF-8)</a>
           <a class="popover-item" href="/api/export/results.xlsx" download="AK上架结果汇总.xlsx">导出结果 Excel (.xlsx)</a>
           <hr class="popover-sep">
-          <button type="button" id="btn-copy-lan-url" class="popover-item">复制 Mac 局域网地址</button>
+          <button type="button" id="btn-copy-lan-url" class="popover-item">复制局域网访问地址</button>
         </div>
-        <a class="btn btn-primary btn-sm" href="/download/client.zip">下载 Win 客户端</a>
+        <a class="btn btn-secondary btn-sm" href="/download/client.zip">Win 客户端</a>
       </div>
     </div>
   </header>
@@ -188,9 +185,9 @@
 
               <div class="grid-2">
                 <div class="field">
-                  <label for="client-name">终端标识</label>
+                  <label for="client-name">提交人 / 设备名</label>
                   <input type="text" id="client-name" name="client_name" value="Win-Workstation" maxlength="64" required autocorrect="off" autocapitalize="none" spellcheck="false" data-error="client-name-error">
-                  <div id="client-name-error" class="error-msg">请输入终端名称。</div>
+                  <div id="client-name-error" class="error-msg">请输入设备或成员名称。</div>
                 </div>
                 <div class="field">
                   <label for="task-note">备注</label>
@@ -203,7 +200,7 @@
           <div id="manual-form-feedback" class="inline-alert" role="status" aria-live="polite" hidden></div>
 
           <button type="submit" id="btn-submit-manual" class="btn btn-primary btn-block">
-            同步到 Mac 并开始上架
+            提交采集
           </button>
         </form>
       </div>
@@ -215,8 +212,8 @@
             <label for="upload-file-input">报价表文件 <span class="label-note">.xlsm / .xlsx / .csv</span></label>
             <div class="dropzone" id="file-dropzone">
               <input type="file" id="upload-file-input" name="file" accept=".xlsm,.xlsx,.csv" required data-error="upload-file-error">
-              <p class="dropzone-title" id="dropzone-label">点击选择或拖拽报价表至此</p>
-              <p class="dropzone-sub">自动识别 UTF-8 / GBK 编码与《新报价表》宏公式</p>
+              <p class="dropzone-title" id="dropzone-label">选择或拖入报价表</p>
+              <p class="dropzone-sub">支持原版 .xlsm 报价表与批量上传表格</p>
             </div>
             <div id="upload-file-error" class="error-msg">请选择 .xlsm、.xlsx 或 .csv 文件。</div>
           </div>
@@ -254,7 +251,7 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label for="upload-client-name">终端标识</label>
+                  <label for="upload-client-name">提交人 / 设备名</label>
                   <input type="text" id="upload-client-name" name="client_name" value="Win-Workstation" maxlength="64">
                 </div>
               </div>
@@ -263,7 +260,7 @@
 
           <div class="action-row">
             <button type="button" id="btn-parse-file" class="btn btn-secondary">解析预览</button>
-            <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>确认同步到 Mac</button>
+            <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>批量提交</button>
           </div>
         </form>
 
@@ -304,18 +301,25 @@
             <button type="button" class="filter-chip" data-status="FAILED">异常</button>
             <button type="button" class="filter-chip" data-status="CANCELLED">已取消</button>
           </div>
-          <search class="board-search">
-            <form id="filter-form">
-              <label for="search-input" class="visually-hidden">搜索任务号、SKU 或链接</label>
-              <input type="search" id="search-input" name="q" placeholder="搜索 SKU / 链接...">
-            </form>
-          </search>
+          <div class="board-right-filters">
+            <label for="owner-filter" class="visually-hidden">按设备筛选</label>
+            <select id="owner-filter" class="owner-filter-select" title="按设备或提交人筛选">
+              <option value="ALL">全部设备</option>
+              <option value="__MINE__">只看我的</option>
+            </select>
+            <search class="board-search">
+              <form id="filter-form">
+                <label for="search-input" class="visually-hidden">搜索任务号、SKU、商品或链接</label>
+                <input type="search" id="search-input" name="q" placeholder="搜索 SKU / 标题 / 链接">
+              </form>
+            </search>
+          </div>
         </div>
       </div>
 
       <div id="tasks-table-container" tabindex="0" role="region" aria-labelledby="board-heading" class="table-wrapper">
         <table class="tasks-table">
-          <caption class="visually-hidden">采集与 AK 链接同步任务列表</caption>
+          <caption class="visually-hidden">采集与 AK 链接任务列表</caption>
           <thead>
             <tr>
               <th scope="col">任务与商品</th>
@@ -326,7 +330,7 @@
           </thead>
           <tbody id="tasks-tbody">
             <tr>
-              <td colspan="4" class="empty-cell">正在同步 Mac 队列数据...</td>
+              <td colspan="4" class="empty-cell">加载任务列表中...</td>
             </tr>
           </tbody>
         </table>
@@ -335,7 +339,7 @@
   </main>
 
   <footer class="footer-bar">
-    <span id="mac-endpoint-info">Mac 局域网同步就绪</span>
+    <span id="mac-endpoint-info">服务就绪</span>
     <span id="footer-lan-url" class="mono"></span>
   </footer>
 

@@ -1204,13 +1204,21 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(r_del.status, 200)
         r_gone = await self.client.get(f"/api/tasks/{fail_tid}")
         self.assertEqual(r_gone.status, 404)
-        # Missing screenshot & missing thumbnail return 404 cleanly; SSRF loopback image URL rejected by default
+        # Missing screenshot & missing thumbnail return 404 cleanly; SSRF & Fake-IP VPN host rules
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
         r_thumb_404 = await self.client.get(f"/api/tasks/{task_id}/thumbnail")
         self.assertEqual(r_thumb_404.status, 404)
         ssrf_blocked = await server.download_safe_image_bytes("http://127.0.0.1:8888/favicon.ico", allow_private_urls=False)
         self.assertIsNone(ssrf_blocked)
+        # Direct 198.18.x.x IP literal is rejected, while domain DNS answer in 198.18.0.0/15 (Clash Fake-IP) is allowed
+        self.assertFalse(await server._validate_remote_image_host("http://198.18.0.32/a.jpg", allow_private_urls=False))
+        self.assertFalse(await server._validate_remote_image_host("http://192.168.1.1/a.jpg", allow_private_urls=False))
+        self.assertFalse(await server._validate_remote_image_host("http://host.local/a.jpg", allow_private_urls=False))
+        self.assertTrue(server._is_forbidden_ip_str("198.18.0.32", allow_fake_ip_vpn=False))
+        self.assertFalse(server._is_forbidden_ip_str("198.18.0.32", allow_fake_ip_vpn=True))
+        self.assertTrue(server._is_forbidden_ip_str("127.0.0.1", allow_fake_ip_vpn=True))
+        self.assertTrue(server._is_forbidden_ip_str("192.168.1.5", allow_fake_ip_vpn=True))
 
         # Verify 3 parallel workers actually execute >= 2 (up to 3) tasks concurrently
         self.peak_concurrent = 0
@@ -1481,9 +1489,11 @@ class PlaywrightWebUITests(unittest.TestCase):
                     mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
                     self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
 
-                    # Restore desktop viewport, submit cover-test URL, verify 1688 thumbnail & hero modal, then verify cancel button
+                    # Restore desktop viewport, customize device name, submit cover-test URL, verify 1688 thumbnail, owner badge & owner filter
                     await page.set_viewport_size({"width": 1366, "height": 860})
                     await page.locator("#tab-manual").click()
+                    await page.locator("#device-name-input").fill("小王-Win")
+                    await page.locator("#device-name-input").dispatch_event("change")
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/cover-test-9988.html")
                     await page.locator("#btn-submit-manual").click()
                     thumb_img = page.locator("#tasks-tbody img.task-thumb-img").first
@@ -1491,6 +1501,31 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await asyncio.sleep(0.2)
                     self.assertTrue(await thumb_img.evaluate("img => img.complete && img.naturalWidth > 0"))
                     self.assertIn("1688 极简银饰戒指", await page.locator("#tasks-tbody").inner_text())
+                    self.assertIn("小王-Win", await page.locator("#tasks-tbody .owner-tag.is-mine").first.inner_text())
+
+                    # Verify owner filter isolates current device's tasks cleanly
+                    total_before_filter = await page.locator("#tasks-tbody tr").count()
+                    self.assertGreaterEqual(total_before_filter, 2)
+                    await page.locator("#owner-filter").select_option("__MINE__")
+                    await asyncio.sleep(0.15)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), 1)
+                    await page.locator("#owner-filter").select_option("ALL")
+                    await asyncio.sleep(0.15)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), total_before_filter)
+
+                    # Verify lazy on-demand thumbnail backfill when DB has product_image but missing cached file
+                    lazy_task = store.create_task({
+                        "client_name": "老记录-设备",
+                        "url": "https://detail.1688.com/offer/lazy-thumb-1.html",
+                        "quote_usd": 22.0,
+                        "product_image": f"http://127.0.0.1:{port}/test-assets/1688-cover.png",
+                    })
+                    lazy_status = await page.evaluate(
+                        "async (tid) => (await fetch('/api/tasks/' + encodeURIComponent(tid) + '/thumbnail')).status",
+                        lazy_task["task_id"],
+                    )
+                    self.assertEqual(lazy_status, 200)
+
                     # Click thumbnail to open enlarged hero preview in detail dialog
                     await page.locator("#tasks-tbody .task-thumb-btn").first.click()
                     await page.locator("#detail-dialog[open] img.detail-hero-img").wait_for(state="visible", timeout=3000)

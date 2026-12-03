@@ -168,11 +168,16 @@ def _detect_image_extension(raw: bytes) -> Optional[str]:
     return None
 
 
-def _is_forbidden_ip_str(ip_str: str) -> bool:
+_FAKE_IP_VPN_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_forbidden_ip_str(ip_str: str, allow_fake_ip_vpn: bool = False) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if allow_fake_ip_vpn and addr.version == 4 and addr in _FAKE_IP_VPN_NET:
+        return False
     return (
         addr.is_private
         or addr.is_loopback
@@ -185,19 +190,23 @@ def _is_forbidden_ip_str(ip_str: str) -> bool:
 
 async def _validate_remote_image_host(url: str, allow_private_urls: bool = False) -> bool:
     parsed = urlparse(url)
-    host = (parsed.hostname or "").strip()
+    host = (parsed.hostname or "").strip().rstrip(".")
     if parsed.scheme not in ("http", "https") or not host:
         return False
     if allow_private_urls:
         return True
-    if host.lower() in ("localhost", "localhost.localdomain"):
+    low_host = host.lower()
+    if low_host in ("localhost", "localhost.localdomain") or low_host.endswith((".local", ".localhost", ".internal", ".lan")):
         return False
-    # Fast check if host itself is a literal IP
+    # Direct IP literal: strictly forbid private, loopback, link-local, and 198.18.0.0/15
     try:
         ipaddress.ip_address(host)
-        return not _is_forbidden_ip_str(host)
+        return not _is_forbidden_ip_str(host, allow_fake_ip_vpn=False)
     except ValueError:
         pass
+    # Require a multi-label public domain name before tolerating TUN Fake-IP (198.18.0.0/15) DNS answers
+    if "." not in low_host:
+        return False
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
@@ -205,7 +214,11 @@ async def _validate_remote_image_host(url: str, allow_private_urls: bool = False
         return False
     if not infos:
         return False
-    return all(not _is_forbidden_ip_str(info[4][0]) for info in infos if info and info[4])
+    return all(
+        not _is_forbidden_ip_str(info[4][0], allow_fake_ip_vpn=True)
+        for info in infos
+        if info and info[4]
+    )
 
 
 async def download_safe_image_bytes(
@@ -214,44 +227,52 @@ async def download_safe_image_bytes(
     max_bytes: int = 5 * 1024 * 1024,
 ) -> Optional[Tuple[bytes, str]]:
     """Download an extracted cover image safely (SSRF host checks + manual redirects + magic-byte validation)."""
-    cur_url = normalize_product_image_url(image_url)
-    if not cur_url:
+    initial_url = normalize_product_image_url(image_url)
+    if not initial_url:
         return None
     timeout = aiohttp.ClientTimeout(total=12)
     headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            for _hop in range(3):
-                if not await _validate_remote_image_host(cur_url, allow_private_urls=allow_private_urls):
-                    return None
-                async with session.get(cur_url, headers=headers, allow_redirects=False) as resp:
-                    if resp.status in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("Location")
-                        if not loc:
-                            return None
-                        cur_url = normalize_product_image_url(urljoin(cur_url, loc))
-                        if not cur_url:
-                            return None
-                        continue
-                    if resp.status != 200:
+    # Try direct first (works with TUN Fake-IP & loopback tests); fall back to system proxy for public URLs if needed
+    proxy_modes = (False,) if allow_private_urls else (False, True)
+    for use_env_proxy in proxy_modes:
+        cur_url = initial_url
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=use_env_proxy) as session:
+                for _hop in range(3):
+                    if not await _validate_remote_image_host(cur_url, allow_private_urls=allow_private_urls):
                         return None
-                    chunks: List[bytes] = []
-                    total = 0
-                    while True:
-                        chunk = await resp.content.read(65536)
-                        if not chunk:
+                    async with session.get(cur_url, headers=headers, allow_redirects=False) as resp:
+                        if resp.status in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("Location")
+                            if not loc:
+                                break
+                            cur_url = normalize_product_image_url(urljoin(cur_url, loc))
+                            if not cur_url:
+                                return None
+                            continue
+                        if resp.status != 200:
                             break
-                        total += len(chunk)
-                        if total > max_bytes:
+                        chunks: List[bytes] = []
+                        total = 0
+                        too_big = False
+                        while True:
+                            chunk = await resp.content.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > max_bytes:
+                                too_big = True
+                                break
+                            chunks.append(chunk)
+                        if too_big:
                             return None
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                    ext = _detect_image_extension(raw)
-                    if not ext:
-                        return None
-                    return raw, ext
-    except Exception:
-        return None
+                        raw = b"".join(chunks)
+                        ext = _detect_image_extension(raw)
+                        if not ext:
+                            return None
+                        return raw, ext
+        except Exception:
+            continue
     return None
 
 
@@ -478,7 +499,11 @@ def create_app(
             updates["product_image"] = clean_img
         if clean_title and clean_title != (cur.get("product_title") or ""):
             updates["product_title"] = clean_title
-        if clean_img and (not cur.get("thumbnail_file") or clean_img != (cur.get("product_image") or "")):
+        cur_thumb = os.path.basename(str(cur.get("thumbnail_file") or "").strip())
+        cur_thumb_exists = bool(
+            cur_thumb and os.path.exists(safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, cur_thumb)))
+        )
+        if clean_img and (not cur_thumb_exists or clean_img != (cur.get("product_image") or "")):
             dl = await download_safe_image_bytes(clean_img, allow_private_urls=allow_private_image_urls)
             if dl is not None:
                 raw_bytes, ext = dl
@@ -487,6 +512,8 @@ def create_app(
                 with open(out_path, "wb") as f_out:
                     f_out.write(raw_bytes)
                 updates["thumbnail_file"] = fname
+            else:
+                print(f"[Mac-Terminal] [WARN] 任务 [{task_id}] 1688 首图缓存失败: {clean_img}")
         if not updates:
             return cur
         updated = task_store.update_task(task_id, **updates)
@@ -1047,11 +1074,16 @@ def create_app(
         if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
             return json_utf8({"error": "非法任务编号"}, status=400)
         task = task_store.get_task(task_id)
-        fname = os.path.basename(str((task or {}).get("thumbnail_file") or "").strip())
-        if not task or not fname:
+        if not task:
             return json_utf8({"error": "暂无商品首图"}, status=404)
-        thumb_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, fname))
-        if not os.path.exists(thumb_path):
+        fname = os.path.basename(str(task.get("thumbnail_file") or "").strip())
+        thumb_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, fname)) if fname else ""
+        if (not fname or not os.path.exists(thumb_path)) and task.get("product_image"):
+            refreshed = await _apply_task_metadata(task_id, img_url=str(task["product_image"]), emit_sse=False)
+            if refreshed:
+                fname = os.path.basename(str(refreshed.get("thumbnail_file") or "").strip())
+                thumb_path = safe_path_inside(thumbnails_dir, os.path.join(thumbnails_dir, fname)) if fname else ""
+        if not fname or not thumb_path or not os.path.exists(thumb_path):
             return json_utf8({"error": "暂无商品首图"}, status=404)
         ext = os.path.splitext(fname)[1].lower()
         ct = _THUMB_EXT_CONTENT_TYPES.get(ext, "image/jpeg")

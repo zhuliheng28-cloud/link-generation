@@ -11,6 +11,7 @@
     eventSource: null,
     filterQuery: "",
     statusFilter: "ALL",
+    ownerFilter: "ALL",
     maxWeightG: 2000,
     primaryLanUrl: window.location.origin,
     toastSeq: 0,
@@ -20,6 +21,7 @@
   const els = {
     ssePill: document.getElementById("sse-pill"),
     sseStatusText: document.getElementById("sse-status-text"),
+    deviceNameInput: document.getElementById("device-name-input"),
     toolsPopover: document.getElementById("tools-popover"),
     btnCopyLanUrl: document.getElementById("btn-copy-lan-url"),
     configBanner: document.getElementById("config-warning-banner"),
@@ -73,6 +75,7 @@
     uploadPreviewBody: document.getElementById("upload-preview-body"),
     uploadFeedback: document.getElementById("upload-feedback"),
     queueStatsSummary: document.getElementById("queue-stats-summary"),
+    ownerFilter: document.getElementById("owner-filter"),
     filterForm: document.getElementById("filter-form"),
     searchInput: document.getElementById("search-input"),
     statusFilterBtns: Array.from(document.querySelectorAll(".filter-chip")),
@@ -141,24 +144,36 @@
     }
   }
 
+  function getCurrentDeviceName() {
+    return (
+      (els.deviceNameInput?.value || "").trim() ||
+      (els.clientName?.value || "").trim() ||
+      "Win-Workstation"
+    );
+  }
+
   function restoreSavedClientName() {
     try {
       const saved = window.localStorage.getItem(CLIENT_STORAGE_KEY);
       if (saved && saved.trim()) {
-        els.clientName.value = saved.trim();
-        els.uploadClientName.value = saved.trim();
+        const clean = saved.trim();
+        if (els.deviceNameInput) els.deviceNameInput.value = clean;
+        if (els.clientName) els.clientName.value = clean;
+        if (els.uploadClientName) els.uploadClientName.value = clean;
       }
     } catch {}
   }
 
-  function persistClientName(name) {
+  function persistClientName(name, shouldRender = false) {
     const clean = (name || "").trim();
     if (!clean) return;
     try {
       window.localStorage.setItem(CLIENT_STORAGE_KEY, clean);
     } catch {}
-    if (els.clientName.value !== clean) els.clientName.value = clean;
-    if (els.uploadClientName.value !== clean) els.uploadClientName.value = clean;
+    if (els.deviceNameInput && els.deviceNameInput.value !== clean) els.deviceNameInput.value = clean;
+    if (els.clientName && els.clientName.value !== clean) els.clientName.value = clean;
+    if (els.uploadClientName && els.uploadClientName.value !== clean) els.uploadClientName.value = clean;
+    if (shouldRender) renderTasks();
   }
 
   function applyNumericCustomValidity(field) {
@@ -513,8 +528,8 @@
         const primaryUrl = info.lan_urls && info.lan_urls.length ? info.lan_urls[0] : window.location.origin;
         state.primaryLanUrl = primaryUrl;
         const workerTxt = info.max_concurrent_workers ? ` · ${info.max_concurrent_workers} 并发` : "";
-        els.macEndpointInfo.textContent = `模板：${info.template_name}${workerTxt} · UTF-8 无损同步`;
-        els.footerLanUrl.textContent = `Mac Hub: ${primaryUrl}`;
+        els.macEndpointInfo.textContent = `报价模板：${info.template_name}${workerTxt}`;
+        els.footerLanUrl.textContent = `局域网地址：${primaryUrl}`;
 
         populateDatalist(els.shippingDatalist, info.shipping_templates);
         populateDatalist(els.categoryDatalist, info.category_presets);
@@ -592,7 +607,7 @@
     }
 
     const mode = els.manualForm.querySelector('input[name="quote_mode"]:checked')?.value || "auto";
-    const clientName = els.clientName.value.trim() || "Win-Workstation";
+    const clientName = getCurrentDeviceName();
     persistClientName(clientName);
     const shippingTpl = els.shippingTemplate.value.trim() || "普货 包邮";
     const category = els.akCategory.value.trim() || "自动判断";
@@ -798,7 +813,7 @@
     els.btnSubmitBatch.textContent = "同步中...";
 
     try {
-      const clientName = els.uploadClientName.value.trim() || "Win-Workstation";
+      const clientName = getCurrentDeviceName();
       persistClientName(clientName);
       const res = await fetch("/api/tasks/batch", {
         method: "POST",
@@ -837,7 +852,7 @@
       state.parsedUploadItems = [];
       els.uploadPreviewArea.hidden = true;
       els.uploadFileInput.value = "";
-      els.dropzoneLabel.textContent = "点击选择或拖拽报价表至此";
+      els.dropzoneLabel.textContent = "选择或拖入报价表";
       await fetchTasks();
     } catch (err) {
       showAlert(els.uploadFeedback, "error", `批量同步失败: ${err.message}`);
@@ -890,16 +905,61 @@
   }
 
   function taskThumbPath(t) {
-    const fname = (t && t.thumbnail_file ? String(t.thumbnail_file).trim() : "");
-    if (!fname || !t.task_id) return "";
-    return `/api/tasks/${encodeURIComponent(t.task_id)}/thumbnail?v=${encodeURIComponent(fname)}`;
+    if (!t || !t.task_id) return "";
+    const fname = t.thumbnail_file ? String(t.thumbnail_file).trim() : "";
+    const rawImg = t.product_image ? String(t.product_image).trim() : "";
+    if (!fname && !rawImg) return "";
+    return `/api/tasks/${encodeURIComponent(t.task_id)}/thumbnail?v=${encodeURIComponent(fname || "1")}`;
+  }
+
+  function syncOwnerFilterOptions() {
+    if (!els.ownerFilter) return;
+    const myName = getCurrentDeviceName();
+    const counts = new Map();
+    for (const t of state.tasks) {
+      const owner = (t.client_name || "").trim() || "未命名";
+      counts.set(owner, (counts.get(owner) || 0) + 1);
+    }
+    const myCount = counts.get(myName) || 0;
+    const frag = document.createDocumentFragment();
+
+    const optAll = el("option", "", `全部设备 (${state.tasks.length})`);
+    optAll.value = "ALL";
+    frag.appendChild(optAll);
+
+    const optMine = el("option", "", `只看我的 · ${myName} (${myCount})`);
+    optMine.value = "__MINE__";
+    frag.appendChild(optMine);
+
+    const sortedOwners = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b, "zh-CN"));
+    for (const owner of sortedOwners) {
+      const opt = el("option", "", `${owner} (${counts.get(owner)})`);
+      opt.value = owner;
+      frag.appendChild(opt);
+    }
+    els.ownerFilter.replaceChildren(frag);
+
+    if (state.ownerFilter !== "ALL" && state.ownerFilter !== "__MINE__" && !counts.has(state.ownerFilter)) {
+      state.ownerFilter = "ALL";
+    }
+    els.ownerFilter.value = state.ownerFilter;
   }
 
   function renderTasks() {
+    syncOwnerFilterOptions();
+    const myName = getCurrentDeviceName();
     const q = state.filterQuery.trim().toLowerCase();
     const sf = state.statusFilter;
+    const of = state.ownerFilter;
 
-    const filtered = state.tasks.filter((t) => {
+    const ownerScoped = state.tasks.filter((t) => {
+      const owner = (t.client_name || "").trim() || "未命名";
+      if (of === "__MINE__") return owner === myName;
+      if (of !== "ALL") return owner === of;
+      return true;
+    });
+
+    const filtered = ownerScoped.filter((t) => {
       if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING") return false;
       if (sf === "SUCCESS" && t.status !== "SUCCESS") return false;
       if (sf === "FAILED" && t.status !== "FAILED") return false;
@@ -923,15 +983,16 @@
       return hay.includes(q);
     });
 
-    const total = state.tasks.length;
-    const active = state.tasks.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
-    const success = state.tasks.filter((t) => t.status === "SUCCESS").length;
-    const failed = state.tasks.filter((t) => t.status === "FAILED").length;
-    els.queueStatsSummary.textContent = `共 ${total} · 进行中 ${active} · 已上架 ${success} · 异常 ${failed}`;
+    const total = ownerScoped.length;
+    const active = ownerScoped.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
+    const success = ownerScoped.filter((t) => t.status === "SUCCESS").length;
+    const failed = ownerScoped.filter((t) => t.status === "FAILED").length;
+    const scopePrefix = of === "__MINE__" ? `${myName}：` : (of !== "ALL" ? `${of}：` : "");
+    els.queueStatsSummary.textContent = `${scopePrefix}共 ${total} · 进行中 ${active} · 已上架 ${success} · 异常 ${failed}`;
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
-      const td = el("td", "empty-cell", total === 0 ? "暂无任务，在左侧粘贴链接即可开始" : "没有匹配当前筛选条件的任务");
+      const td = el("td", "empty-cell", state.tasks.length === 0 ? "暂无任务，在左侧粘贴链接即可提交" : "没有匹配当前筛选条件的任务");
       td.colSpan = 4;
       tr.appendChild(td);
       els.tasksTbody.replaceChildren(tr);
@@ -941,8 +1002,10 @@
     const frag = document.createDocumentFragment();
     for (const t of filtered) {
       const tr = document.createElement("tr");
+      const ownerName = (t.client_name || "").trim() || "未命名";
+      const isMine = ownerName === myName;
 
-      // Col 1: 1688 Cover Thumbnail + Task ID + Platform + Title + Source URL + Meta
+      // Col 1: 1688 Cover Thumbnail + Task ID + Owner + Platform + Title + Source URL + Time
       const th = el("th");
       th.scope = "row";
       const wrap = el("div", "task-item-wrap");
@@ -971,6 +1034,9 @@
       const infoCol = el("div", "task-info-col");
       const idLine = el("div", "task-id-line mono");
       idLine.appendChild(document.createTextNode(t.task_id || ""));
+      const ownerBadge = el("span", isMine ? "owner-tag is-mine" : "owner-tag", ownerName);
+      ownerBadge.title = `提交人/设备: ${ownerName}`;
+      idLine.appendChild(ownerBadge);
       idLine.appendChild(el("span", "platform-tag", t.platform || "other"));
       infoCol.appendChild(idLine);
 
@@ -992,7 +1058,7 @@
       } else {
         infoCol.appendChild(el("span", "url-truncate", t.url || "-"));
       }
-      infoCol.appendChild(el("span", "sub-meta", `${t.client_name || "-"} · ${shortTime(t.updated_at)}`));
+      infoCol.appendChild(el("span", "sub-meta", shortTime(t.updated_at)));
       wrap.appendChild(infoCol);
       th.appendChild(wrap);
       tr.appendChild(th);
@@ -1338,7 +1404,7 @@
 
     es.onopen = () => {
       els.ssePill.dataset.state = "connected";
-      els.sseStatusText.textContent = "Mac 已连接";
+      els.sseStatusText.textContent = "已连接";
     };
 
     es.onerror = () => {
@@ -1440,8 +1506,26 @@
       elItem.addEventListener("change", updateSummaryBadges);
     });
 
-    els.clientName.addEventListener("change", () => persistClientName(els.clientName.value));
-    els.uploadClientName.addEventListener("change", () => persistClientName(els.uploadClientName.value));
+    if (els.deviceNameInput) {
+      els.deviceNameInput.addEventListener("input", () => {
+        if (els.deviceNameInput.value.trim()) {
+          persistClientName(els.deviceNameInput.value, true);
+        }
+      });
+      els.deviceNameInput.addEventListener("change", () => {
+        const val = els.deviceNameInput.value.trim() || "Win-Workstation";
+        els.deviceNameInput.value = val;
+        persistClientName(val, true);
+      });
+    }
+    els.clientName.addEventListener("change", () => persistClientName(els.clientName.value, true));
+    els.uploadClientName.addEventListener("change", () => persistClientName(els.uploadClientName.value, true));
+    if (els.ownerFilter) {
+      els.ownerFilter.addEventListener("change", () => {
+        state.ownerFilter = els.ownerFilter.value || "ALL";
+        renderTasks();
+      });
+    }
 
     els.manualForm.addEventListener("submit", handleManualSubmit);
     els.btnParseFile.addEventListener("click", parseSelectedFile);
@@ -1457,7 +1541,7 @@
         els.dropzoneLabel.textContent = `已选: ${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
         els.uploadFileInput.setCustomValidity("");
       } else {
-        els.dropzoneLabel.textContent = "点击选择或拖拽报价表至此";
+        els.dropzoneLabel.textContent = "选择或拖入报价表";
       }
     });
 
