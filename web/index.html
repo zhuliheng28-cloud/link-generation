@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>采集报价工作台</title>
+  <title>采集系统</title>
   <link rel="icon" href="/favicon.ico" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -11,7 +11,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-block">
-        <h1>采集报价工作台</h1>
+        <h1>采集系统</h1>
         <div class="connection-pill" id="sse-pill" data-state="connecting">
           <span class="pulse-dot" aria-hidden="true"></span>
           <span id="sse-status-text">连接中...</span>
@@ -33,7 +33,7 @@
           <a class="popover-item" href="/api/export/results.csv" download="AK上架结果汇总_UTF8.csv">导出结果 CSV (UTF-8)</a>
           <a class="popover-item" href="/api/export/results.xlsx" download="AK上架结果汇总.xlsx">导出结果 Excel (.xlsx)</a>
           <hr class="popover-sep">
-          <button type="button" id="btn-copy-lan-url" class="popover-item">复制局域网访问地址</button>
+          <button type="button" id="btn-copy-lan-url" class="popover-item">复制访问地址</button>
         </div>
         <a class="btn btn-secondary btn-sm" href="/download/client.zip">Win 客户端</a>
       </div>
@@ -48,9 +48,9 @@
     <!-- Left Column: Streamlined Task Submission -->
     <section class="panel submit-panel" aria-labelledby="submit-heading">
       <div class="panel-head-compact">
-        <h2 id="submit-heading">新建任务</h2>
+        <h2 id="submit-heading">新增采集</h2>
         <div class="mode-tabs" role="tablist" aria-label="录入方式">
-          <button type="button" role="tab" id="tab-manual" class="mode-tab is-active" aria-selected="true" aria-controls="panel-manual">快捷录入</button>
+          <button type="button" role="tab" id="tab-manual" class="mode-tab is-active" aria-selected="true" aria-controls="panel-manual">手动录入</button>
           <button type="button" role="tab" id="tab-upload" class="mode-tab" aria-selected="false" aria-controls="panel-upload">上传表格</button>
         </div>
       </div>
@@ -108,13 +108,13 @@
               </div>
               <div class="quote-sub mono" id="preview-profit">运费 ¥95.77 · 利 ¥40.19</div>
               <details class="clean-accordion channels-disclosure">
-                <summary>查看全渠道报价对比</summary>
+                <summary>查看其他线路报价</summary>
                 <div class="accordion-body">
                   <div class="mini-table-wrap">
                     <table class="mini-table">
                       <thead>
                         <tr>
-                          <th scope="col">渠道</th>
+                          <th scope="col">线路</th>
                           <th scope="col">属性</th>
                           <th scope="col">运费</th>
                           <th scope="col">报价($)</th>
@@ -137,10 +137,10 @@
             </div>
           </div>
 
-          <!-- Collapsed Secondary Settings (Progressive Disclosure) -->
-              <details id="advanced-options" class="clean-accordion advanced-box">
+          <!-- Collapsed Secondary Settings -->
+          <details id="advanced-options" class="clean-accordion advanced-box">
             <summary>
-              <span>高级设置</span>
+              <span>更多设置</span>
               <span id="advanced-summary-badge" class="summary-chip">Aliexpress 普货 · 普货 包邮 · 20%</span>
             </summary>
             <div class="accordion-body">
@@ -162,13 +162,13 @@
               </div>
 
               <div class="field">
-                <label for="channel-pref">报价渠道偏好</label>
+                <label for="channel-pref">物流线路</label>
                 <select id="channel-pref" name="preference">
-                  <option value="Aliexpress 普货" selected>Aliexpress 普货（默认推荐）</option>
-                  <option value="普货最低">普货最低报价</option>
-                  <option value="全场最低">全场最低报价</option>
-                  <option value="带电最低">含电池最低报价</option>
-                  <option value="特货最低">特货最低报价</option>
+                  <option value="Aliexpress 普货" selected>Aliexpress 普货（默认）</option>
+                  <option value="普货最低">普货最低价</option>
+                  <option value="全场最低">所有线路最低价</option>
+                  <option value="带电最低">带电最低价</option>
+                  <option value="特货最低">特货最低价</option>
                 </select>
               </div>
 
@@ -225,7 +225,7 @@
 
           <details id="upload-advanced-options" class="clean-accordion advanced-box">
             <summary>
-              <span>默认上架设置</span>
+              <span>上架设置</span>
               <span id="upload-summary-badge" class="summary-chip">普货 包邮 · 自动分类</span>
             </summary>
             <div class="accordion-body">
@@ -241,13 +241,13 @@
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label for="upload-channel-pref">默认渠道偏好</label>
+                  <label for="upload-channel-pref">默认物流线路</label>
                   <select id="upload-channel-pref" name="preference">
-                    <option value="Aliexpress 普货" selected>Aliexpress 普货（默认推荐）</option>
-                    <option value="普货最低">普货最低报价</option>
-                    <option value="全场最低">全场最低报价</option>
-                    <option value="带电最低">含电池最低报价</option>
-                    <option value="特货最低">特货最低报价</option>
+                    <option value="Aliexpress 普货" selected>Aliexpress 普货（默认）</option>
+                    <option value="普货最低">普货最低价</option>
+                    <option value="全场最低">所有线路最低价</option>
+                    <option value="带电最低">带电最低价</option>
+                    <option value="特货最低">特货最低价</option>
                   </select>
                 </div>
                 <div class="field">
@@ -259,7 +259,7 @@
           </details>
 
           <div class="action-row">
-            <button type="button" id="btn-parse-file" class="btn btn-secondary">解析预览</button>
+            <button type="button" id="btn-parse-file" class="btn btn-secondary">预览表格</button>
             <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>批量提交</button>
           </div>
         </form>
@@ -289,8 +289,8 @@
     <section class="panel board-panel" aria-labelledby="board-heading">
       <div class="board-toolbar">
         <div class="board-title-row">
-          <h2 id="board-heading">任务队列</h2>
-          <span class="stats-inline" id="queue-stats-summary">同步中...</span>
+          <h2 id="board-heading">采集列表</h2>
+          <span class="stats-inline" id="queue-stats-summary">加载中...</span>
         </div>
 
         <div class="board-controls">
@@ -339,7 +339,7 @@
   </main>
 
   <footer class="footer-bar">
-    <span id="mac-endpoint-info">服务就绪</span>
+    <span id="mac-endpoint-info">就绪</span>
     <span id="footer-lan-url" class="mono"></span>
   </footer>
 
@@ -380,7 +380,7 @@
   </dialog>
 
   <!-- Toast Notification Region -->
-  <div id="toast-region" role="region" aria-label="实时同步通知" class="toast-region"></div>
+  <div id="toast-region" role="region" aria-label="提示消息" class="toast-region"></div>
   <div id="aria-announcer" class="visually-hidden" aria-live="polite"></div>
 
   <script src="/static/app.js"></script>

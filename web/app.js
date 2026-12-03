@@ -527,9 +527,9 @@
         const info = await infoRes.json();
         const primaryUrl = info.lan_urls && info.lan_urls.length ? info.lan_urls[0] : window.location.origin;
         state.primaryLanUrl = primaryUrl;
-        const workerTxt = info.max_concurrent_workers ? ` · ${info.max_concurrent_workers} 并发` : "";
-        els.macEndpointInfo.textContent = `报价模板：${info.template_name}${workerTxt}`;
-        els.footerLanUrl.textContent = `局域网地址：${primaryUrl}`;
+        const workerTxt = info.max_concurrent_workers ? ` · 最多同时采 ${info.max_concurrent_workers} 个` : "";
+        els.macEndpointInfo.textContent = `报价表：${info.template_name}${workerTxt}`;
+        els.footerLanUrl.textContent = `访问地址：${primaryUrl}`;
 
         populateDatalist(els.shippingDatalist, info.shipping_templates);
         populateDatalist(els.categoryDatalist, info.category_presets);
@@ -662,11 +662,11 @@
 
       const count = items.length === 1 ? 1 : (data.created?.length || items.length);
       const firstId = items.length === 1 ? data.task?.task_id : data.created?.[0]?.task_id;
-      showAlert(els.manualFeedback, "success", `已加入 Mac 队列 (${count} 条 · ${firstId})`);
+      showAlert(els.manualFeedback, "success", `已提交 (${count} 条 · ${firstId})`);
       els.sourceUrls.value = "";
       await fetchTasks();
     } catch (err) {
-      showAlert(els.manualFeedback, "error", `连接 Mac 失败: ${err.message}`);
+      showAlert(els.manualFeedback, "error", `提交失败: ${err.message}`);
     } finally {
       els.btnSubmitManual.disabled = false;
       els.btnSubmitManual.textContent = oldText;
@@ -848,14 +848,14 @@
         return;
       }
 
-      showAlert(els.uploadFeedback, "success", `已同步 ${data.created?.length || 0} 条任务到 Mac 队列`);
+      showAlert(els.uploadFeedback, "success", `已提交 ${data.created?.length || 0} 条任务`);
       state.parsedUploadItems = [];
       els.uploadPreviewArea.hidden = true;
       els.uploadFileInput.value = "";
       els.dropzoneLabel.textContent = "选择或拖入报价表";
       await fetchTasks();
     } catch (err) {
-      showAlert(els.uploadFeedback, "error", `批量同步失败: ${err.message}`);
+      showAlert(els.uploadFeedback, "error", `批量提交失败: ${err.message}`);
       els.btnSubmitBatch.disabled = false;
     } finally {
       els.btnSubmitBatch.textContent = oldText;
@@ -1272,7 +1272,7 @@
         });
         if (res.ok) {
           const calc = await res.json();
-          body.appendChild(el("p", "detail-label", "全渠道报价对照（《新报价表20230504(3)》）"));
+          body.appendChild(el("p", "detail-label", "各线路报价明细"));
           const wrap = el("div", "mini-table-wrap");
           const tbl = el("table", "mini-table");
           const thead = el("thead");
@@ -1343,7 +1343,7 @@
         method: "POST",
       });
       if (res.ok) {
-        showToast("已重新排队", `任务 ${taskId} 已重新加入 Mac 队列`, "info");
+        showToast("已重新提交", `任务 ${taskId} 已重新排队`, "info");
         await fetchTasks();
       } else {
         const d = await res.json().catch(() => ({}));
@@ -1437,7 +1437,7 @@
         } else if (payload.event === "cancelled" && payload.task) {
           showToast(
             `任务 ${payload.task.task_id} 已取消`,
-            "可随时点击重试重新加入采集队列",
+            "需要时可点击重试重新采集",
             "info"
           );
         }
