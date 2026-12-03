@@ -366,6 +366,20 @@ AK_SHIPPING_ALIASES = {
 
 AK_CATEGORY_PRESETS = [
     "自动判断",
+    "T恤(T-Shirts)",
+    "Shirts",
+    "女式衬衫（带纽扣）(Women Shirt)",
+    "Polo衫(Polo Shirts)",
+    "连衣裙(Dresses)",
+    "半身裙(Skirts)",
+    "休闲短裤(Casual Shorts)",
+    "休闲裤(Casual Pants)",
+    "牛仔裤(Jeans)",
+    "套头衫(Pullovers)",
+    "卫衣帽衫(Hoodies & Sweatshirts)",
+    "夹克(Jackets)",
+    "比基尼套装(Bikinis Set)",
+    "沙滩裙/沙滩上衣/披纱(Cover-Ups)",
     "阅读镜(Reading Glasses)",
     "太阳镜(Sunglasses)",
     "戒指(Rings)",
@@ -379,8 +393,6 @@ AK_CATEGORY_PRESETS = [
     "耳机(Earphones & Headphones)",
     "双肩背包(Backpacks)",
     "Quartz Wristwatches",
-    "T恤(T-Shirts)",
-    "连衣裙(Dresses)",
     "男士休闲鞋(Men's Casual Shoes)",
     "Makeup Tools & Accessories",
     "养猫用品(Cat Supplies)",
@@ -396,6 +408,12 @@ _CATEGORY_NOISE_PATTERNS = (
     "key rings",
     "car lights",
     "dispenser robot",
+    "baby clothing",
+    "children's clothing",
+    "maternity",
+    "muslim fashion",
+    "pet products",
+    "toy ",
 )
 
 
@@ -405,7 +423,28 @@ def infer_ak_category(zh_title: str = "", en_title: str = "") -> str:
     en = (en_title or "").strip().lower()
     combined = f"{zh} {en}"
 
+    # Detect explicit women/men cues for apparel leaves that split by gender in AK
+    has_women = any(k in zh for k in ("女装", "女士", "女款", "女式", "女夏", "女冬", "女秋", "女春", "女")) or bool(
+        re.search(r"\b(?:women'?s?|ladies|female|girls?)\b", en)
+    )
+    has_men = any(k in zh for k in ("男装", "男士", "男款", "男式", "短裤男", "男")) or bool(
+        re.search(r"\b(?:men'?s?|male)\b", en)
+    )
+    is_women_only = has_women and not has_men
+
     zh_en_rules = [
+        # 1. Explicit pet products (STRICT pet-only cues; NEVER bare 'collar' which matches shirt stand-collar!)
+        (
+            ("猫隧道", "猫抓板", "猫窝", "养猫", "猫砂", "猫玩具", "猫咪", "猫爬架", "猫笼", "猫粮", "猫碗", "猫项圈"),
+            (r"\bcat\s+(?:toy|bed|tunnel|bowl|tree|collar|litter|cage|scratch|suppl)",),
+            "养猫用品(Cat Supplies)",
+        ),
+        (
+            ("宠物用品", "宠物", "牵引绳", "狗窝", "狗链", "养狗", "狗狗", "狗玩具", "狗项圈", "狗衣", "宠物衣"),
+            (r"\b(?:pet\s+(?:suppl|toy|bed|collar|leash|harness|bowl|cage|tunnel|clothes)|dog\s+(?:collar|leash|harness|bed|toy|bowl|coat|clothes|suppl)|puppy)\b",),
+            "养狗用品(Dog Supplies)",
+        ),
+        # 2. Eyewear / Electronics / Lighting / Jewelry / Watches
         (("老花", "近视", "防蓝光", "镜片", "眼镜"), (r"\b(?:reading\s+glass|eyeglass|lens\s+patch|lens\s+sticker|spectacle)s?\b",), "阅读镜(Reading Glasses)"),
         (("太阳镜", "墨镜", "偏光镜"), (r"\bsunglass",), "太阳镜(Sunglasses)"),
         (("手机膜", "钢化膜", "屏幕保护膜"), (r"\bscreen\s+protector",), "屏幕保护用品(Screen Protectors)"),
@@ -417,8 +456,38 @@ def infer_ak_category(zh_title: str = "", en_title: str = "") -> str:
         (("手镯",), (r"\bbangles?\b",), "手镯(Bangles)"),
         (("脚链",), (r"\banklets?\b",), "脚链(Anklets)"),
         (("手链", "手串"), (r"\bbracelets?\b",), "手链(Bracelets)"),
-        (("手表", "腕表", "智能表", "石英表", "机械表"), (r"\b(?:wristwatch|smartwatch|watch(?:es)?)\b",), "Quartz Wristwatches"),
+        (("手表", "腕表", "智能表", "石英表", "机械表", "机械机芯"), (r"\b(?:wristwatch|smartwatch|watch(?:es)?)\b",), "Quartz Wristwatches"),
         (("戒指", "指环", "戒圈"), (r"(?<!key\s)\brings?\b", r"\bsignet\b"), "戒指(Rings)"),
+        # 3. Apparel & Swimwear (ordered from most specific garment types to general tops)
+        (("比基尼", "泳衣", "泳装", "分体泳", "三点式", "连体泳"), (r"\b(?:bikini|swimwear|swimsuit|bathing\s+suit)s?\b",), "比基尼套装(Bikinis Set)"),
+        (("沙滩防晒", "防晒衫", "防晒衣", "沙滩裙", "沙滩上衣", "披纱", "罩衫"), (r"\b(?:cover-?ups?|beach\s+(?:shirt|dress|kimono)|sun\s+shirt)\b",), "沙滩裙/沙滩上衣/披纱(Cover-Ups)"),
+        (("连衣裙", "吊带裙", "长裙", "晚礼服", "礼服裙"), (r"\bdresses?\b",), "连衣裙(Dresses)"),
+        (("半身裙", "短裙", "百褶裙", "包臀裙", "a字裙"), (r"\bskirts?\b",), "半身裙(Skirts)"),
+        (("牛仔裤",), (r"\b(?:jeans|denim\s+(?:pants|trousers))\b",), "牛仔裤(Jeans)" if is_women_only else "Jeans"),
+        (("沙滩短裤", "沙滩裤", "泳裤"), (r"\b(?:board\s+shorts|swim\s+trunks)\b",), "沙滩短裤(Board Shorts)"),
+        (("短裤", "五分裤", "中裤", "热裤", "工装短裤", "休闲短裤", "牛仔短裤"), (r"\bshorts\b",), "短裤(Shorts)" if is_women_only else "休闲短裤(Casual Shorts)"),
+        (("阔腿裤", "休闲裤", "工装裤", "西装裤", "卫裤", "运动裤", "长裤", "打底裤", "裤子"), (r"\b(?:pants|trousers|sweatpants|joggers|leggings)\b",), "长裤/九分七分五分裤(Pants & Capris)" if is_women_only else "休闲裤(Casual Pants)"),
+        (("polo", "翻领短袖"), (r"\bpolo(?:\s+shirt)?s?\b",), "Polo衫(Polo Shirts)"),
+        (("开衫",), (r"\bcardigans?\b",), "开衫(Cardigan)"),
+        (("针织衫", "毛衣", "套头衫", "高领针织"), (r"\b(?:sweater|knitwear|pullover)s?\b",), "套头衫(Pullovers)"),
+        (("卫衣", "帽衫"), (r"\b(?:hoodie|sweatshirt)s?\b",), "卫衣帽衫(Hoodies & Sweatshirts)"),
+        (("羽绒服", "羽绒马甲"), (r"\bdown\s+coats?\b",), "羽绒服/羽绒背心(Down Coats)"),
+        (("风衣",), (r"\btrench(?:\s+coat)?s?\b",), "风衣(Trench)"),
+        (("棒球服", "夹克", "外套", "皮衣", "牛仔外套", "冲锋衣", "棉服"), (r"\b(?:jacket|coat|bomber|parka|windbreaker|overshirt)s?\b",), "夹克(Jackets)"),
+        (("西服", "西装"), (r"\b(?:blazers?|dress\s+suits?|business\s+suits?)\b",), "西服套装(Suits)"),
+        (("衬衣", "衬衫", "雪纺衫", "格子衫", "条纹衫"), (r"(?<!t-)(?<!t\s)(?<!sweat)(?<!under)\bshirts?\b", r"\bblouses?\b"), "女式衬衫（带纽扣）(Women Shirt)" if is_women_only else "Shirts"),
+        (("内衣", "文胸", "睡衣", "家居服"), (r"\b(?:pajama|lingerie|underwear|bra)s?\b",), "Pajama Sets"),
+        (("背心", "吊带"), (r"\b(?:tank\s+top|camisole|cami)s?\b",), "背心，吊带(Tanks & Camis)" if is_women_only else "背心(Tank Tops)"),
+        (("t恤", "短袖", "文化衫", "打底衫", "上衣"), (r"\b(?:t-?shirts?|tees?)\b",), "T恤(T-Shirts)"),
+        # 4. Shoes / Bags / Beauty
+        (("拖鞋",), (r"\bslippers?\b",), "男士拖鞋(Men's Slippers)"),
+        (("凉鞋",), (r"\bsandals?\b",), "男士凉鞋(Men's Sandals)"),
+        (("运动鞋", "靴子", "皮鞋", "休闲鞋", "板鞋"), (r"\b(?:shoe|sneaker|boot)s?\b",), "男士休闲鞋(Men's Casual Shoes)"),
+        (("化妆包",), (r"\bcosmetic\s+bag",), "化妆包(Cosmetic Bags & Cases)"),
+        (("钱包", "卡包", "零钱包"), (r"\b(?:wallet|coin\s+purse|card\s+holder)s?\b",), "钱包(Wallets)"),
+        (("背包", "双肩包", "斜挎包", "手提包", "女包", "男包", "书包"), (r"\b(?:backpack|handbag|crossbody|tote\s+bag)s?\b",), "双肩背包(Backpacks)"),
+        (("化妆", "口红", "眼影", "粉底", "美妆", "粉扑", "美甲"), (r"\b(?:makeup|cosmetic|lipstick|eyeshadow|beauty)\b",), "Makeup Tools & Accessories"),
+        # 5. Kitchen / Storage / Audio / Chargers / Toys / Fitness / Tools
         (("沥水", "水槽", "厨房", "碗架", "砧板", "菜板", "餐具", "厨具"), (r"\b(?:kitchen|drain\s+basket|dish\s+rack|sink|cutlery|utensil|cookware)\b",), "厨房收纳用品(Kitchen Storage & Organization)"),
         (("收纳盒", "收纳箱", "整理箱"), (r"\b(?:storage\s+box|storage\s+bin)s?\b",), "Storage Boxes & Bins"),
         (("收纳", "置物", "衣架", "鞋架"), (r"\b(?:storage|organizer|rack|shelf|hanger)s?\b",), "收纳篮(Storage Baskets)"),
@@ -426,25 +495,10 @@ def infer_ak_category(zh_title: str = "", en_title: str = "") -> str:
         (("耳机", "蓝牙耳机", "耳塞"), (r"\b(?:headphone|earphone|earbud)s?\b",), "耳机(Earphones & Headphones)"),
         (("充电器", "充电头", "快充"), (r"\bchargers?\b",), "充电器(Chargers)"),
         (("数据线", "充电线"), (r"\b(?:usb\s+cable|charging\s+cable|data\s+cable)s?\b",), "数码线材(Digital Cables)"),
-        (("化妆包",), (r"\bcosmetic\s+bag",), "化妆包(Cosmetic Bags & Cases)"),
-        (("钱包", "卡包", "零钱包"), (r"\b(?:wallet|coin\s+purse|card\s+holder)s?\b",), "钱包(Wallets)"),
-        (("背包", "双肩包", "斜挎包", "手提包", "女包", "男包", "书包"), (r"\b(?:backpack|handbag|crossbody|tote\s+bag)s?\b",), "双肩背包(Backpacks)"),
-        (("化妆", "口红", "眼影", "粉底", "美妆", "粉扑", "美甲"), (r"\b(?:makeup|cosmetic|lipstick|eyeshadow|beauty)\b",), "Makeup Tools & Accessories"),
-        (("猫抓板", "猫窝", "养猫", "猫砂", "猫玩具"), (r"\bcat\s+(?:toy|bed|bowl|tree|collar|suppl)",), "养猫用品(Cat Supplies)"),
-        (("宠物", "牵引绳", "狗窝", "狗链", "养狗"), (r"\b(?:pet\s+suppl|dog|leash|collar)\b",), "养狗用品(Dog Supplies)"),
-        (("连衣裙",), (r"\bdresses?\b",), "连衣裙(Dresses)"),
-        (("卫衣", "帽衫"), (r"\b(?:hoodie|sweatshirt)s?\b",), "卫衣帽衫(Hoodies & Sweatshirts)"),
-        (("西服", "西装"), (r"\b(?:suits?|blazers?)\b",), "西服套装(Suits)"),
-        (("外套", "夹克", "风衣"), (r"\b(?:jacket|coat|trench)s?\b",), "夹克(Jackets)"),
-        (("内衣", "文胸", "睡衣"), (r"\b(?:pajama|lingerie|underwear|bra)s?\b",), "Pajama Sets"),
-        (("t恤", "衬衫", "上衣", "裤子"), (r"\b(?:t-shirt|shirt|pants)s?\b",), "T恤(T-Shirts)"),
-        (("拖鞋",), (r"\bslippers?\b",), "男士拖鞋(Men's Slippers)"),
-        (("凉鞋",), (r"\bsandals?\b",), "男士凉鞋(Men's Sandals)"),
-        (("运动鞋", "靴子", "皮鞋", "休闲鞋"), (r"\b(?:shoe|sneaker|boot)s?\b",), "男士休闲鞋(Men's Casual Shoes)"),
         (("积木",), (r"\bbuilding\s+blocks?\b",), "积木(Blocks)"),
         (("玩具", "模型", "手办", "玩偶", "毛绒"), (r"\b(?:toy|puzzle|plush|doll)s?\b",), "填充/毛绒动物(Stuffed & Plush Animals)"),
         (("瑜伽",), (r"\byoga\b",), "瑜伽用品(Yoga Equipment)"),
-        (("健身", "哑铃", "跳绳", "运动"), (r"\b(?:fitness|gym|dumbbell|sport)s?\b",), "便携健身器材(Portable Fitness Equipment)"),
+        (("健身器材", "哑铃", "跳绳", "弹力带", "健腹轮", "握力器"), (r"\b(?:fitness\s+equip|dumbbell|jump\s+rope|resistance\s+band|gym\s+equip)s?\b",), "便携健身器材(Portable Fitness Equipment)"),
         (("扳手",), (r"\bwrench(?:es)?\b",), "扳手(Wrench)"),
         (("螺丝刀", "工具", "电钻", "五金"), (r"\b(?:screwdriver|drill|hardware\s+tool)s?\b",), "螺丝刀(Screwdriver)"),
         (("饰品", "首饰", "宝石"), (r"\b(?:jewelry|gemstone)\b",), "首饰套装(Jewelry Sets)"),
@@ -508,12 +562,15 @@ def _build_category_search_terms(cat_name: str) -> list:
 
 
 async def _pick_best_visible_category_option(opt_locator, term: str):
-    """Pick the best visible option, preferring exact leaf matches and avoiding known false-positive leaves."""
+    """Pick the best visible option, preferring exact adult leaf matches and avoiding false-positive/baby/pet leaves."""
     cnt = await opt_locator.count()
     if cnt <= 0:
         return None
     term_low = term.lower()
+    is_pet_query = any(w in term_low for w in ("cat", "dog", "pet", "猫", "狗", "宠"))
     explicit_noise = {p for p in _CATEGORY_NOISE_PATTERNS if p in term_low}
+    if is_pet_query:
+        explicit_noise.add("pet products")
     scored = []
     limit = min(cnt, 25)
     for i in range(limit):
@@ -555,7 +612,19 @@ async def _select_category_option(page, cat_item, cat_name: str) -> str:
     candidates = _build_category_search_terms(cat_name)
     opt_locator = page.locator(".arco-select-option:visible, .arco-cascader-option:visible")
     for term in candidates:
-        await cat_item.click()
+        try:
+            if hasattr(cat_item, "is_visible") and not await cat_item.is_visible():
+                wrapper = page.locator("#categoryId").first
+                if await wrapper.count() > 0:
+                    await wrapper.click()
+                    await asyncio.sleep(0.3)
+            await cat_item.click()
+        except Exception:
+            wrapper = page.locator("#categoryId").first
+            if await wrapper.count() > 0:
+                await wrapper.click()
+                await asyncio.sleep(0.3)
+            await cat_item.click(force=True)
         await asyncio.sleep(0.5)
         await cat_item.fill("")
         await cat_item.fill(term)

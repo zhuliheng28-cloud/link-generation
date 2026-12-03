@@ -464,6 +464,24 @@ class PipelineHelpersTests(unittest.TestCase):
         self.assertEqual(ak_publisher.infer_ak_category("", "Shockproof iPhone Case"), "手机包/手机壳(Mobile Phone Cases & Covers)")
         self.assertEqual(ak_publisher.infer_ak_category("双肩背包", "Travel Backpack"), "双肩背包(Backpacks)")
         self.assertEqual(ak_publisher.infer_ak_category("未知小百货", "Generic Item"), "收纳篮(Storage Baskets)")
+        # Regression: stand-collar / short-sleeve shirts must NEVER misclassify as Dog Supplies or Shorts
+        self.assertEqual(
+            ak_publisher.infer_ak_category("男士涤纶条纹衬衣休闲舒适短袖纽扣立领衬衣", "Men's Polyester Striped Short-Sleeved Stand Collar Shirt"),
+            "Shirts",
+        )
+        self.assertEqual(
+            ak_publisher.infer_ak_category("2026夏装休闲短裤男潮牌五分裤", "2026 Summer Casual Shorts Men"),
+            "休闲短裤(Casual Shorts)",
+        )
+        self.assertEqual(
+            ak_publisher.infer_ak_category("2027泳装新款户外运动女性感比基尼泳衣", "2027 Swimwear Sport Bikini Set"),
+            "比基尼套装(Bikinis Set)",
+        )
+        self.assertEqual(ak_publisher.infer_ak_category("沙滩防晒衫", "Beach Sun Shirt"), "沙滩裙/沙滩上衣/披纱(Cover-Ups)")
+        self.assertEqual(ak_publisher.infer_ak_category("男装加厚高领针织衫毛衣", "Men's Knitted Sweater"), "套头衫(Pullovers)")
+        self.assertEqual(ak_publisher.infer_ak_category("女式条纹雪纺衬衫", "Women Striped Button Shirt"), "女式衬衫（带纽扣）(Women Shirt)")
+        self.assertEqual(ak_publisher.infer_ak_category("跨境猫隧道可折叠猫窝宠物用品", "Cat Tunnel Bed Pet Supplies"), "养猫用品(Cat Supplies)")
+        self.assertEqual(ak_publisher.infer_ak_category("宠物牵引绳狗项圈", "Dog Collar Leash"), "养狗用品(Dog Supplies)")
 
         # Verify _select_online_title_link excludes "原商品地址" and picks the AK product link
         class FakeLink:
@@ -578,6 +596,14 @@ class PipelineHelpersTests(unittest.TestCase):
             ])
             await ak_publisher._select_category_option(ring_page, FakeCatInput(ring_page.state), "Rings")
             self.assertEqual(ring_page.state["clicked"], "Jewelry & Accessories / 流行饰品 / 戒指(Rings)")
+
+            # Verify adult clothing beats Mother & Kids / Baby Clothing when selecting T-Shirts
+            tee_page = FakeCatPage(available=[
+                "Mother & Kids / 婴儿服装/配件（0-2岁）(Baby Clothing) / T恤(T-Shirts)",
+                "Men's Clothing / 上衣，T恤(Tops & Tees) / T恤(T-Shirts)",
+            ])
+            await ak_publisher._select_category_option(tee_page, FakeCatInput(tee_page.state), "T恤(T-Shirts)")
+            self.assertEqual(tee_page.state["clicked"], "Men's Clothing / 上衣，T恤(Tops & Tees) / T恤(T-Shirts)")
 
             # Verify detect_login_or_fatal_message stops on 1688 login/captcha alerts and ignores success messages
             self.assertIsNone(pipeline_worker.detect_login_or_fatal_message(["采集任务已提交", "保存成功"]))
