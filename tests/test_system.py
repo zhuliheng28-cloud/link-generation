@@ -864,14 +864,48 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertEqual(res_full["updated_rows"], 1)
                 self.assertEqual(res_full["readback_values"], ["24.10", "24.10", "31.11", "24.10"])
 
+                # Verify apply_ak_variant_weights writes distinct per-row weights & protects unmatched rows
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <div class="arco-tabs-content-item-active">
+                        <div>
+                          <span class="arco-input-wrapper arco-input-number"><input id="batch-w" placeholder="重量" type="text"></span>
+                          <button type="button" onclick="
+                            const v = document.getElementById('batch-w').value;
+                            document.querySelectorAll('table.arco-table-element tbody tr td:nth-child(4) input').forEach(i => i.value = v);
+                          ">批量设置</button>
+                        </div>
+                        <table class="arco-table-element">
+                          <thead><tr><th>Color</th><th>Size</th><th>价格($)</th><th>重量(g)</th><th>自定义SKU</th></tr></thead>
+                          <tbody>
+                            <tr><td>Grey</td><td>50*80cm</td><td><input type="text" value="23.60"></td><td><input type="text" value="500"></td><td><input type="text" value="DK1-Grey-50*80cm"></td></tr>
+                            <tr><td>Grey</td><td>80*120cm</td><td><input type="text" value="29.89"></td><td><input type="text" value="500"></td><td><input type="text" value="DK1-Grey-80*120cm"></td></tr>
+                            <tr><td>Grey</td><td>120*180cm</td><td><input type="text" value="43.35"></td><td><input type="text" value="500"></td><td><input type="text" value="DK1-Grey-120*180cm"></td></tr>
+                            <tr><td>Blue</td><td>120*180cm</td><td><input type="text" value="43.35"></td><td><input type="text" value="500"></td><td><input type="text" value="DK1-Blue-120*180cm"></td></tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </body></html>
+                """)
+                vw_rows = [
+                    {"sku": "MB1-Grey-50*80cm", "attrs": ["Grey", "50*80cm"], "weight_g": 350},
+                    {"sku": "MB1-Grey-80*120cm", "attrs": ["Grey", "80*120cm"], "weight_g": 750},
+                    {"sku": "MB1-Grey-120*180cm", "attrs": ["Grey", "120*180cm"], "weight_g": 1800},
+                ]
+                res_w = await ak_publisher.apply_ak_variant_weights(page, vw_rows, fallback_weight_g=1800)
+                self.assertEqual(res_w["mode"], "per_variant")
+                self.assertEqual(res_w["matched_rows"], 3)
+                self.assertEqual(res_w["mismatched_rows"], 0)
+                self.assertEqual(res_w["readback_values"], ["350", "750", "1800", "1800"])
+
                 # Regression test for 30-variant Mabang paginated table (5 colors x 6 sizes = 30 rows, 10/page):
-                # Tier 1 (Vue productForm.productPropert holds all 30 while DOM only shows 10)
+                # Tier 1 (Vue productForm.productPropert holds all 30 with weights while DOM only shows 10)
                 await page.set_content("""
                     <!doctype html><html><body>
                       <div class="mb-wrap">
                         <div class="el-table" id="mb-tbl">
                           <div class="el-table__header"><table><thead><tr>
-                            <th>属性图</th><th>Color</th><th>Size</th><th>sku编号</th><th>成本价(RMB)</th>
+                            <th>属性图</th><th>Color</th><th>Size</th><th>sku编号</th><th>成本价(RMB)</th><th>重量(g)</th>
                           </tr></thead></table></div>
                           <div class="el-table__body-wrapper"><table><tbody id="mb-body"></tbody></table></div>
                         </div>
@@ -883,15 +917,16 @@ class PipelineHelpersTests(unittest.TestCase):
                       <script>
                         const colors = ['Grey', 'Red', 'Red #2', 'Blue', 'Yellow'];
                         const sizes = [
-                          ['50*80cm', 23.2], ['60*90cm', 31.32], ['80*120cm', 55.68],
-                          ['90*120cm', 62.64], ['90*150cm', 78.3], ['120*180cm', 125.28]
+                          ['50*80cm', 23.2, 350], ['60*90cm', 31.32, 480], ['80*120cm', 55.68, 750],
+                          ['90*120cm', 62.64, 920], ['90*150cm', 78.3, 1150], ['120*180cm', 125.28, 1800]
                         ];
                         window.__all30 = [];
                         for (const c of colors) {
-                          for (const [s, p] of sizes) {
+                          for (const [s, p, w] of sizes) {
                             window.__all30.push({
                               sku: 'VEDH994601-' + c + '-' + s,
                               price: p,
+                              weight: w,
                               propertyLabel: c + '||' + s,
                               property: [{propertyName: 'Color', propertyValue: c}, {propertyName: 'Size', propertyValue: s}]
                             });
@@ -906,7 +941,7 @@ class PipelineHelpersTests(unittest.TestCase):
                           for (const it of slice) {
                             const tr = document.createElement('tr');
                             tr.className = 'el-table__row';
-                            tr.innerHTML = '<td></td><td>' + it.property[0].propertyValue + '</td><td>' + it.property[1].propertyValue + '</td><td><input value="' + it.sku + '"></td><td><input value="' + it.price + '"></td>';
+                            tr.innerHTML = '<td></td><td>' + it.property[0].propertyValue + '</td><td>' + it.property[1].propertyValue + '</td><td><input value="' + it.sku + '"></td><td><input value="' + it.price + '"></td><td><input value="' + it.weight + '"></td>';
                             tb.appendChild(tr);
                           }
                           document.querySelector('.btn-next').disabled = (curPage >= 3);
@@ -923,13 +958,16 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertEqual({v["attrs"][0] for v in all_via_vue}, {"Grey", "Red", "Red #2", "Blue", "Yellow"})
                 self.assertEqual(max(v["cost_cny"] for v in all_via_vue), 125.28)
                 self.assertEqual(min(v["cost_cny"] for v in all_via_vue), 23.2)
+                self.assertEqual(all_via_vue[0]["weight_g"], 350.0)
+                self.assertEqual(all_via_vue[0]["attr_names"], ["Color", "Size"])
 
-                # Tier 2 (DOM pagination fallback when Vue __vue__ is absent: walks all 3 pages -> 30 rows)
+                # Tier 2 (DOM pagination fallback when Vue __vue__ is absent: walks all 3 pages -> 30 rows with weight)
                 await page.evaluate("() => { delete document.getElementById('mb-tbl').__vue__; }")
                 all_via_pages = await pipeline_worker.extract_all_mabang_variants(page)
                 self.assertEqual(len(all_via_pages), 30)
                 self.assertEqual({v["attrs"][0] for v in all_via_pages}, {"Grey", "Red", "Red #2", "Blue", "Yellow"})
                 self.assertEqual(len({v["sku"] for v in all_via_pages}), 30)
+                self.assertEqual(all_via_pages[-1]["weight_g"], 1800.0)
 
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""
@@ -1135,6 +1173,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.active_concurrent = 0
         self.peak_concurrent = 0
         self.seen_weights = {}
+        self.seen_stage2_variants = {}
 
         async def fake_worker(
             target_url,
@@ -1143,6 +1182,9 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             category="Reading Glasses",
             weight_g=None,
             auto_fetch_cost=False,
+            stop_before_ak=False,
+            resume_mabang_result=None,
+            confirmed_variants=None,
             headless_mabang=False,
             headless_ak=True,
             on_progress=None,
@@ -1155,6 +1197,52 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             if self.active_concurrent > self.peak_concurrent:
                 self.peak_concurrent = self.active_concurrent
             try:
+                if resume_mabang_result and confirmed_variants:
+                    self.seen_stage2_variants[target_url] = confirmed_variants
+                    max_usd = max(float(v["quote_usd"]) for v in confirmed_variants)
+                    return {
+                        "main_sku": resume_mabang_result["main_sku"],
+                        "translated_title": resume_mabang_result.get("translated_title", ""),
+                        "variant_quotes": confirmed_variants,
+                        "variant_price_range": {
+                            "min_cost_cny": min(float(v["cost_cny"]) for v in confirmed_variants),
+                            "max_cost_cny": max(float(v["cost_cny"]) for v in confirmed_variants),
+                            "min_usd": min(float(v["quote_usd"]) for v in confirmed_variants),
+                            "max_usd": max_usd,
+                            "min_weight_g": min(float(v["weight_g"]) for v in confirmed_variants),
+                            "max_weight_g": max(float(v["weight_g"]) for v in confirmed_variants),
+                            "distinct_count": len({f"{float(v['quote_usd']):.2f}" for v in confirmed_variants}),
+                            "variant_count": len(confirmed_variants),
+                        },
+                        "ak_result": {
+                            "status": "SUCCESS",
+                            "product_id": "998878",
+                            "price_usd": f"{max_usd:.2f}",
+                            "frontend_url": "https://web.akdropshipping.com/akproducts/998878",
+                            "direct_product_url": "https://web.akdropshipping.com/akproducts/998878",
+                        },
+                        "status": "SUCCESS",
+                    }
+                if stop_before_ak:
+                    pending = [
+                        {"sku": "DM100-Grey-50*80cm", "attrs": ["Grey", "50*80cm"], "attr_names": ["Color", "Size"], "cost_cny": 23.2, "weight_g": 350.0},
+                        {"sku": "DM100-Grey-120*180cm", "attrs": ["Grey", "120*180cm"], "attr_names": ["Color", "Size"], "cost_cny": 125.28, "weight_g": 2500.0},
+                        {"sku": "DM100-Blue-50*80cm", "attrs": ["Blue", "50*80cm"], "attr_names": ["Color", "Size"], "cost_cny": 23.2, "weight_g": 350.0},
+                        {"sku": "DM100-Blue-120*180cm", "attrs": ["Blue", "120*180cm"], "attr_names": ["Color", "Size"], "cost_cny": 125.28, "weight_g": 2500.0},
+                    ]
+                    return {
+                        "status": "WAITING_CONFIRM",
+                        "main_sku": "DM100",
+                        "translated_title": "Elastic Entrance Mat",
+                        "source_cost_cny": 23.2,
+                        "resolved_category": "Mats",
+                        "pending_variants": pending,
+                        "mabang_snapshot": {
+                            "main_sku": "DM100",
+                            "translated_title": "Elastic Entrance Mat",
+                            "resolved_category": "Mats",
+                        },
+                    }
                 if "parallel-" in target_url:
                     await asyncio.sleep(0.25)
                 if "slow-cancel" in target_url:
@@ -1500,6 +1588,75 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(mv_res["variant_price_range"]["distinct_count"], 3)
         self.assertEqual(len({v["quote_usd"] for v in mv_res["variant_quotes"]}), 3)
 
+        # Verify 4th mode: auto_source_confirm (no weight upfront -> WAITING_CONFIRM -> confirm-variants -> Stage 2 AK)
+        r_batch_q = await self.client.post(
+            "/api/quote/calculate-batch",
+            json={
+                "items": [
+                    {"cost_cny": 26.2, "weight_g": 350},
+                    {"cost_cny": 128.28, "weight_g": 2500},
+                ],
+            },
+        )
+        self.assertEqual(r_batch_q.status, 200)
+        bq_res = (await r_batch_q.json())["results"]
+        self.assertTrue(bq_res[0]["ok"])
+        self.assertGreater(bq_res[0]["quote_usd"], 0)
+        self.assertFalse(bq_res[1]["ok"])
+        self.assertTrue(bq_res[1]["overweight"])
+
+        r_cv = await self.client.post(
+            "/api/tasks",
+            json={
+                "url": "https://detail.1688.com/offer/confirm-variants-test.html",
+                "quote_mode": "auto_source_confirm",
+                "confirm_variants": True,
+                "domestic_shipping_cny": 3,
+            },
+        )
+        self.assertEqual(r_cv.status, 200)
+        cv_created = (await r_cv.json())["task"]
+        self.assertEqual(cv_created["quote_source"], "auto_1688_confirm_pending")
+        self.assertIsNone(cv_created["weight_g"])
+        cv_tid = cv_created["task_id"]
+        for _ in range(40):
+            cv_cur = await (await self.client.get(f"/api/tasks/{cv_tid}")).json()
+            if cv_cur["status"] == "WAITING_CONFIRM":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(cv_cur["status"], "WAITING_CONFIRM")
+        self.assertEqual(len(cv_cur["result"]["pending_variants"]), 4)
+        # Overweight (>2000g) without manual_price must be rejected with clear 400
+        r_cv_bad = await self.client.post(
+            f"/api/tasks/{cv_tid}/confirm-variants",
+            json={"variants": [{"sku": "DM100-Grey-120*180cm", "attrs": ["Grey", "120*180cm"], "cost_cny": 125.28, "weight_g": 2500, "manual_price": False}]},
+        )
+        self.assertEqual(r_cv_bad.status, 400)
+        # Confirm with auto-calculated 350g + manual-override $55.00 for 2500g overweight variant
+        r_cv_ok = await self.client.post(
+            f"/api/tasks/{cv_tid}/confirm-variants",
+            json={
+                "variants": [
+                    {"sku": "DM100-Grey-50*80cm", "attrs": ["Grey", "50*80cm"], "cost_cny": 23.2, "weight_g": 350, "manual_price": False},
+                    {"sku": "DM100-Grey-120*180cm", "attrs": ["Grey", "120*180cm"], "cost_cny": 125.28, "weight_g": 2500, "quote_usd": 55.0, "manual_price": True},
+                    {"sku": "DM100-Blue-50*80cm", "attrs": ["Blue", "50*80cm"], "cost_cny": 23.2, "weight_g": 350, "manual_price": False},
+                    {"sku": "DM100-Blue-120*180cm", "attrs": ["Blue", "120*180cm"], "cost_cny": 125.28, "weight_g": 2500, "quote_usd": 55.0, "manual_price": True},
+                ]
+            },
+        )
+        self.assertEqual(r_cv_ok.status, 200)
+        for _ in range(40):
+            cv_done = await (await self.client.get(f"/api/tasks/{cv_tid}")).json()
+            if cv_done["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(cv_done["status"], "SUCCESS")
+        self.assertEqual(cv_done["ak_frontend_url"], "https://web.akdropshipping.com/akproducts/998878")
+        self.assertEqual(len(self.seen_stage2_variants["https://detail.1688.com/offer/confirm-variants-test.html"]), 4)
+        self.assertEqual(cv_done["result"]["variant_price_range"]["max_usd"], 55.0)
+        self.assertEqual(cv_done["result"]["variant_price_range"]["min_weight_g"], 350.0)
+        self.assertEqual(cv_done["result"]["variant_price_range"]["max_weight_g"], 2500.0)
+
         # Missing screenshot & missing thumbnail return 404 cleanly; SSRF & Fake-IP VPN host rules
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
@@ -1590,6 +1747,54 @@ class PlaywrightWebUITests(unittest.TestCase):
 
                 async def ui_fake_worker(**kwargs):
                     target_u = kwargs.get("target_url") or ""
+                    if kwargs.get("resume_mabang_result") and kwargs.get("confirmed_variants"):
+                        cvars = kwargs["confirmed_variants"]
+                        max_u = max(float(v["quote_usd"]) for v in cvars)
+                        return {
+                            "main_sku": kwargs["resume_mabang_result"]["main_sku"],
+                            "translated_title": "Elastic Mat Confirmed",
+                            "variant_quotes": cvars,
+                            "variant_price_range": {
+                                "min_cost_cny": min(float(v["cost_cny"]) for v in cvars),
+                                "max_cost_cny": max(float(v["cost_cny"]) for v in cvars),
+                                "min_usd": min(float(v["quote_usd"]) for v in cvars),
+                                "max_usd": max_u,
+                                "min_weight_g": min(float(v["weight_g"]) for v in cvars),
+                                "max_weight_g": max(float(v["weight_g"]) for v in cvars),
+                                "distinct_count": len({f"{float(v['quote_usd']):.2f}" for v in cvars}),
+                                "variant_count": len(cvars),
+                            },
+                            "ak_result": {
+                                "status": "SUCCESS",
+                                "product_id": "889901",
+                                "price_usd": f"{max_u:.2f}",
+                                "frontend_url": "https://web.akdropshipping.com/akproducts/889901",
+                                "direct_product_url": "https://web.akdropshipping.com/akproducts/889901",
+                            },
+                        }
+                    if kwargs.get("stop_before_ak"):
+                        return {
+                            "status": "WAITING_CONFIRM",
+                            "main_sku": "DMUI888",
+                            "translated_title": "Elastic Entrance Mat",
+                            "product_title": "弹力王进门垫",
+                            "source_cost_cny": 23.2,
+                            "resolved_category": "Mats",
+                            "pending_variants": [
+                                {"sku": "DMUI888-Grey-50*80cm", "attrs": ["Grey", "50*80cm"], "attr_names": ["Color", "Size"], "cost_cny": 23.2, "weight_g": 300},
+                                {"sku": "DMUI888-Grey-80*120cm", "attrs": ["Grey", "80*120cm"], "attr_names": ["Color", "Size"], "cost_cny": 55.68, "weight_g": 750},
+                                {"sku": "DMUI888-Grey-120*180cm", "attrs": ["Grey", "120*180cm"], "attr_names": ["Color", "Size"], "cost_cny": 125.28, "weight_g": ""},
+                                {"sku": "DMUI888-Blue-50*80cm", "attrs": ["Blue", "50*80cm"], "attr_names": ["Color", "Size"], "cost_cny": 23.2, "weight_g": 300},
+                                {"sku": "DMUI888-Blue-80*120cm", "attrs": ["Blue", "80*120cm"], "attr_names": ["Color", "Size"], "cost_cny": 55.68, "weight_g": 750},
+                                {"sku": "DMUI888-Blue-120*180cm", "attrs": ["Blue", "120*180cm"], "attr_names": ["Color", "Size"], "cost_cny": 125.28, "weight_g": ""},
+                            ],
+                            "mabang_snapshot": {
+                                "main_sku": "DMUI888",
+                                "translated_title": "Elastic Entrance Mat",
+                                "product_title": "弹力王进门垫",
+                                "resolved_category": "Mats",
+                            },
+                        }
                     if "slow-ui-cancel" in target_u:
                         if kwargs.get("on_progress"):
                             await kwargs["on_progress"]("MABANG_WAIT", "采集等待中")
@@ -1891,6 +2096,57 @@ class PlaywrightWebUITests(unittest.TestCase):
                     self.assertIn("Black / 2XL (UI1-Black-2XL)", dlg_text)
                     self.assertIn("$31.11", dlg_text)
                     await page.locator('#detail-dialog button:has-text("关闭")').click()
+
+                    # Verify 4th mode (自动取价+分变体重量) end-to-end: hides weight/cost, pauses at WAITING_CONFIRM,
+                    # opens smart-grouped modal (6 SKUs -> 3 size rows), left edits auto-calc right, right supports direct override & >2000g manual price,
+                    # expand toggle preserves edits across all 6 SKUs, submit resumes Stage 2 directly to SUCCESS!
+                    await page.locator('input[name="quote_mode"][value="auto_source_confirm"]').check()
+                    await asyncio.sleep(0.25)
+                    self.assertTrue(await page.locator("#express-fee-field").is_visible())
+                    self.assertFalse(await page.locator("#weight-field").is_visible())
+                    self.assertFalse(await page.locator("#cost-cny-field").is_visible())
+                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "分变体定重")
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/confirm-ui-flow.html")
+                    await page.locator("#btn-submit-manual").click()
+                    confirm_btn = page.locator('#tasks-tbody button:has-text("确认重价")').first
+                    await confirm_btn.wait_for(state="visible", timeout=6000)
+                    await confirm_btn.click()
+                    await page.locator("#confirm-variants-dialog[open]").wait_for(state="visible", timeout=4000)
+                    await asyncio.sleep(0.4)
+                    # Smart grouping collapses 6 SKUs (2 colors x 3 sizes) into 3 rows
+                    self.assertEqual(await page.locator("#confirm-variants-tbody tr").count(), 3)
+                    # Row 0 (50*80cm): change weight 300 -> 450 and verify right-hand AK price updates live
+                    r0_price_before = await page.locator('#confirm-variants-tbody tr:nth-child(1) input[data-col="price"]').input_value()
+                    await page.locator('#confirm-variants-tbody tr:nth-child(1) input[data-col="weight"]').fill("450")
+                    await asyncio.sleep(0.45)
+                    r0_price_after = await page.locator('#confirm-variants-tbody tr:nth-child(1) input[data-col="price"]').input_value()
+                    self.assertTrue(float(r0_price_after) > float(r0_price_before))
+                    # Row 1 (80*120cm): directly override right-hand AK price to 39.99 -> '已手改' tag appears
+                    await page.locator('#confirm-variants-tbody tr:nth-child(2) input[data-col="price"]').fill("39.99")
+                    await asyncio.sleep(0.15)
+                    self.assertIn("已手改", await page.locator("#confirm-variants-tbody tr:nth-child(2)").inner_text())
+                    # Row 2 (120*180cm): enter 2500g (>2000g limit) -> amber hint appears -> manually fill $55.00
+                    await page.locator('#confirm-variants-tbody tr:nth-child(3) input[data-col="weight"]').fill("2500")
+                    await asyncio.sleep(0.45)
+                    self.assertIn("超2000g", await page.locator("#confirm-variants-tbody tr:nth-child(3)").inner_text())
+                    await page.locator('#confirm-variants-tbody tr:nth-child(3) input[data-col="price"]').fill("55.00")
+                    await asyncio.sleep(0.15)
+                    # Uncheck smart grouping -> expands to all 6 SKUs with edits propagated to both Grey & Blue
+                    await page.locator("#confirm-group-toggle").uncheck()
+                    await asyncio.sleep(0.15)
+                    self.assertEqual(await page.locator("#confirm-variants-tbody tr").count(), 6)
+                    self.assertEqual(await page.locator('#confirm-variants-tbody tr:nth-child(4) input[data-col="weight"]').input_value(), "450")
+                    self.assertEqual(await page.locator('#confirm-variants-tbody tr:nth-child(5) input[data-col="price"]').input_value(), "39.99")
+                    self.assertEqual(await page.locator('#confirm-variants-tbody tr:nth-child(6) input[data-col="price"]').input_value(), "55.00")
+                    # Submit confirmed variants -> modal closes & Stage 2 publishes directly to AK
+                    await page.locator("#btn-confirm-variants-submit").click()
+                    await page.locator('a[href="https://web.akdropshipping.com/akproducts/889901"]').first.wait_for(state="visible", timeout=6000)
+                    cv_row_txt = await page.locator("#tasks-tbody tr").first.inner_text()
+                    self.assertIn("$55.00", cv_row_txt)
+                    self.assertIn("450~2500g", cv_row_txt)
+                    # Switch back to auto_source for subsequent cancel test
+                    await page.locator('input[name="quote_mode"][value="auto_source"]').check()
+                    await page.locator("#weight-val").fill("680")
 
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/slow-ui-cancel.html")
                     await page.locator("#btn-submit-manual").click()

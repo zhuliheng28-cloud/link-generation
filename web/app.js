@@ -36,9 +36,12 @@
     clientName: document.getElementById("client-name"),
     sourceUrls: document.getElementById("source-urls"),
     autoCalcSection: document.getElementById("auto-calc-section"),
+    autoCalcGrid: document.getElementById("auto-calc-grid"),
     directQuoteSection: document.getElementById("direct-quote-section"),
     expressFeeField: document.getElementById("express-fee-field"),
     costCnyField: document.getElementById("cost-cny-field"),
+    weightField: document.getElementById("weight-field"),
+    channelsDisclosure: document.getElementById("channels-disclosure"),
     costCny: document.getElementById("cost-cny"),
     weightVal: document.getElementById("weight-val"),
     weightUnit: document.getElementById("weight-unit"),
@@ -88,6 +91,17 @@
     detailDialog: document.getElementById("detail-dialog"),
     detailTitle: document.getElementById("detail-title"),
     detailBody: document.getElementById("detail-body"),
+    confirmDialog: document.getElementById("confirm-variants-dialog"),
+    confirmTitle: document.getElementById("confirm-variants-title"),
+    confirmHero: document.getElementById("confirm-variants-hero"),
+    confirmGroupWrap: document.getElementById("confirm-group-wrap"),
+    confirmGroupToggle: document.getElementById("confirm-group-toggle"),
+    confirmGroupLabel: document.getElementById("confirm-group-label"),
+    confirmSummary: document.getElementById("confirm-variants-summary"),
+    confirmTbody: document.getElementById("confirm-variants-tbody"),
+    confirmFeedback: document.getElementById("confirm-variants-feedback"),
+    btnConfirmCancel: document.getElementById("btn-confirm-variants-cancel"),
+    btnConfirmSubmit: document.getElementById("btn-confirm-variants-submit"),
     toastRegion: document.getElementById("toast-region"),
     announcer: document.getElementById("aria-announcer"),
   };
@@ -266,29 +280,40 @@
   }
 
   function setupDialog() {
-    const dialog = els.detailDialog;
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      const outside = (e) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener("pointerdown", (e) => {
-        pressedOutside = outside(e);
-      });
-      dialog.addEventListener("pointerup", (e) => {
-        if (pressedOutside && outside(e)) dialog.close();
-      });
-    }
-    dialog.addEventListener("close", () => {
-      dialog.returnValue = "";
-      if (state.pendingToasts.length > 0) {
-        const queued = state.pendingToasts.splice(0);
-        for (const item of queued) {
-          showToast(item.title, item.message, item.tone);
-        }
+    const bindDialogClose = (dialog) => {
+      if (!dialog) return;
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e) => {
+          const r = dialog.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        dialog.addEventListener("pointerdown", (e) => {
+          pressedOutside = outside(e);
+        });
+        dialog.addEventListener("pointerup", (e) => {
+          if (pressedOutside && outside(e)) dialog.close();
+        });
       }
-    });
+      dialog.addEventListener("close", () => {
+        dialog.returnValue = "";
+        if (state.pendingToasts.length > 0 && !isAnyModalOpen()) {
+          const queued = state.pendingToasts.splice(0);
+          for (const item of queued) {
+            showToast(item.title, item.message, item.tone);
+          }
+        }
+      });
+    };
+    bindDialogClose(els.detailDialog);
+    bindDialogClose(els.confirmDialog);
+  }
+
+  function isAnyModalOpen() {
+    return Boolean(
+      (els.detailDialog && els.detailDialog.open) ||
+      (els.confirmDialog && els.confirmDialog.open)
+    );
   }
 
   function repositionToasts() {
@@ -302,7 +327,7 @@
   }
 
   function showToast(title, message, tone = "info") {
-    if (els.detailDialog && els.detailDialog.open) {
+    if (isAnyModalOpen()) {
       state.pendingToasts.push({ title, message, tone });
       return;
     }
@@ -430,16 +455,22 @@
     const mode = getSelectedQuoteMode();
     const isDirect = mode === "direct";
     const isAutoSource = mode === "auto_source";
+    const isConfirmVariants = mode === "auto_source_confirm";
     const isManualCost = mode === "auto";
+    const usesExpressFee = isAutoSource || isConfirmVariants;
+    const needsWeight = isAutoSource || isManualCost;
 
     els.autoCalcSection.hidden = isDirect;
     els.directQuoteSection.hidden = !isDirect;
-    if (els.expressFeeField) els.expressFeeField.hidden = !isAutoSource;
+    if (els.expressFeeField) els.expressFeeField.hidden = !usesExpressFee;
     if (els.costCnyField) els.costCnyField.hidden = !isManualCost;
-    if (els.btnDownloadPreviewXlsx) els.btnDownloadPreviewXlsx.hidden = isAutoSource;
+    if (els.weightField) els.weightField.hidden = !needsWeight;
+    if (els.autoCalcGrid) els.autoCalcGrid.classList.toggle("single-col", isConfirmVariants);
+    if (els.channelsDisclosure) els.channelsDisclosure.hidden = isConfirmVariants;
+    if (els.btnDownloadPreviewXlsx) els.btnDownloadPreviewXlsx.hidden = usesExpressFee;
 
     els.costCny.required = isManualCost;
-    els.weightVal.required = !isDirect;
+    els.weightVal.required = needsWeight;
     els.directPrice.required = isDirect;
 
     els.autoCalcSection.querySelectorAll("input, select").forEach((ctrl) => {
@@ -448,7 +479,9 @@
       } else if (ctrl === els.costCny) {
         ctrl.disabled = !isManualCost;
       } else if (ctrl.name === "express_fee") {
-        ctrl.disabled = !isAutoSource;
+        ctrl.disabled = !usesExpressFee;
+      } else if (ctrl === els.weightVal || ctrl === els.weightUnit) {
+        ctrl.disabled = !needsWeight;
       } else {
         ctrl.disabled = false;
       }
@@ -478,6 +511,16 @@
     updateSummaryBadges();
     const mode = getSelectedQuoteMode();
     if (mode === "direct") return;
+    if (mode === "auto_source_confirm") {
+      const fee = getSelectedExpressFee();
+      const pref = (els.channelPref?.value || "Aliexpress 普货").replace(/^线路:/, "");
+      els.previewQuoteUsd.textContent = "分变体定重";
+      els.previewChannel.textContent = pref;
+      els.previewProfit.textContent = `马帮采完后弹窗填各规格重量并实时算价 · 国内快递 +¥${fee}`;
+      els.previewChannelsBody.replaceChildren();
+      state.latestQuoteCalc = null;
+      return;
+    }
     const isAutoSource = mode === "auto_source";
     const cost = isAutoSource ? 0 : parseFloat(els.costCny.value);
     const weight = parseFloat(els.weightVal.value);
@@ -667,6 +710,21 @@
           directItem.weight_unit = "g";
         }
         return directItem;
+      }
+      if (mode === "auto_source_confirm") {
+        return {
+          url,
+          quote_mode: "auto_source_confirm",
+          confirm_variants: true,
+          domestic_shipping_cny: getSelectedExpressFee(),
+          margin_pct: parseFloat(els.marginPct.value || "20"),
+          exchange_rate: parseFloat(els.exchangeRate.value || "6.8"),
+          country: els.countrySelect.value,
+          preference: els.channelPref.value,
+          shipping_template: shippingTpl,
+          category,
+          note,
+        };
       }
       if (mode === "auto_source") {
         return {
@@ -927,6 +985,7 @@
     switch (status) {
       case "QUEUED": return "排队中";
       case "PROCESSING": return "采集中";
+      case "WAITING_CONFIRM": return "待确认重价";
       case "SUCCESS": return "已上架";
       case "FAILED": return "异常";
       case "CANCELLED": return "已取消";
@@ -1021,7 +1080,7 @@
     });
 
     const filtered = ownerScoped.filter((t) => {
-      if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING") return false;
+      if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING" && t.status !== "WAITING_CONFIRM") return false;
       if (sf === "SUCCESS" && t.status !== "SUCCESS") return false;
       if (sf === "FAILED" && t.status !== "FAILED") return false;
       if (sf === "CANCELLED" && t.status !== "CANCELLED") return false;
@@ -1045,11 +1104,13 @@
     });
 
     const total = ownerScoped.length;
+    const waitingConfirm = ownerScoped.filter((t) => t.status === "WAITING_CONFIRM").length;
     const active = ownerScoped.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
     const success = ownerScoped.filter((t) => t.status === "SUCCESS").length;
     const failed = ownerScoped.filter((t) => t.status === "FAILED").length;
     const scopePrefix = of === "__MINE__" ? `${myName}：` : (of !== "ALL" ? `${of}：` : "");
-    els.queueStatsSummary.textContent = `${scopePrefix}共 ${total} · 进行中 ${active} · 已上架 ${success} · 异常 ${failed}`;
+    const waitPart = waitingConfirm > 0 ? ` · 待确认 ${waitingConfirm}` : "";
+    els.queueStatsSummary.textContent = `${scopePrefix}共 ${total} · 进行中 ${active}${waitPart} · 已上架 ${success} · 异常 ${failed}`;
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
@@ -1127,7 +1188,9 @@
       // Col 2: Quote + Cost/Weight + Channel
       const tdQuote = el("td", "mono");
       tdQuote.dataset.label = "报价";
-      const isPendingPrice = t.quote_source === "auto_1688_pending" && !(Number(t.quote_usd) > 0);
+      const isWaitingConfirm = t.status === "WAITING_CONFIRM";
+      const isConfirmPending = t.quote_source === "auto_1688_confirm_pending" && !(Number(t.quote_usd) > 0);
+      const isPendingPrice = (t.quote_source === "auto_1688_pending" || isConfirmPending) && !(Number(t.quote_usd) > 0);
       const vr = t.result?.variant_price_range;
       const hasMultiPrice = !!(
         vr &&
@@ -1135,30 +1198,47 @@
         vr.max_usd != null &&
         Number(vr.min_usd) !== Number(vr.max_usd)
       );
-      const priceLabel = isPendingPrice
-        ? "待取1688价"
-        : hasMultiPrice
-          ? `$${Number(vr.min_usd).toFixed(2)}~$${Number(vr.max_usd).toFixed(2)}`
-          : `$${Number(t.quote_usd).toFixed(2)}`;
+      const hasMultiWeight = !!(
+        vr &&
+        vr.min_weight_g != null &&
+        vr.max_weight_g != null &&
+        Number(vr.min_weight_g) !== Number(vr.max_weight_g)
+      );
+      const weightDisp = hasMultiWeight
+        ? `${Number(vr.min_weight_g).toFixed(0)}~${Number(vr.max_weight_g).toFixed(0)}g`
+        : (t.weight_g != null ? `${Number(t.weight_g).toFixed(0)}g` : "");
+      const priceLabel = isWaitingConfirm
+        ? "待确认重价"
+        : isConfirmPending
+          ? "分变体定重"
+          : isPendingPrice
+            ? "待取1688价"
+            : hasMultiPrice
+              ? `$${Number(vr.min_usd).toFixed(2)}~$${Number(vr.max_usd).toFixed(2)}`
+              : `$${Number(t.quote_usd).toFixed(2)}`;
       tdQuote.appendChild(el("div", "quote-cell-price", priceLabel));
-      if (isPendingPrice) {
+      if (isWaitingConfirm) {
+        const pvCount = Array.isArray(t.result?.pending_variants) ? t.result.pending_variants.length : 0;
         const feeVal = Number(t.domestic_shipping_cny || 0);
-        const wTxt = t.weight_g != null ? `${Number(t.weight_g).toFixed(0)}g` : "-";
+        tdQuote.appendChild(el("span", "sub-meta", `${pvCount > 0 ? `${pvCount}规格 · ` : ""}快递+¥${feeVal}`));
+      } else if (isPendingPrice) {
+        const feeVal = Number(t.domestic_shipping_cny || 0);
+        const wTxt = weightDisp || "采后填重";
         tdQuote.appendChild(el("span", "sub-meta", `快递+¥${feeVal} · ${wTxt}`));
-      } else if (hasMultiPrice && t.weight_g != null) {
+      } else if (hasMultiPrice && weightDisp) {
         const feeVal = Number(t.domestic_shipping_cny || 0);
         const rangeTxt = vr.min_cost_cny != null && vr.max_cost_cny != null
           ? (feeVal > 0 ? `¥${Number(vr.min_cost_cny)}~¥${Number(vr.max_cost_cny)}+¥${feeVal}` : `¥${Number(vr.min_cost_cny)}~¥${Number(vr.max_cost_cny)}`)
           : `多规格分价`;
-        tdQuote.appendChild(el("span", "sub-meta", `${rangeTxt} · ${Number(t.weight_g).toFixed(0)}g`));
-      } else if (t.source_cost_cny != null && t.weight_g != null) {
+        tdQuote.appendChild(el("span", "sub-meta", `${rangeTxt} · ${weightDisp}`));
+      } else if (t.source_cost_cny != null && weightDisp) {
         const feeVal = Number(t.domestic_shipping_cny || 0);
         const costTxt = feeVal > 0 ? `¥${Number(t.source_cost_cny)}+¥${feeVal}` : `¥${Number(t.source_cost_cny)}`;
-        tdQuote.appendChild(el("span", "sub-meta", `${costTxt} · ${Number(t.weight_g).toFixed(0)}g`));
-      } else if (t.cost_cny != null && t.weight_g != null) {
-        tdQuote.appendChild(el("span", "sub-meta", `¥${Number(t.cost_cny).toFixed(0)} · ${Number(t.weight_g).toFixed(0)}g`));
-      } else if (t.weight_g != null) {
-        tdQuote.appendChild(el("span", "sub-meta", `直接报价 · ${Number(t.weight_g).toFixed(0)}g`));
+        tdQuote.appendChild(el("span", "sub-meta", `${costTxt} · ${weightDisp}`));
+      } else if (t.cost_cny != null && weightDisp) {
+        tdQuote.appendChild(el("span", "sub-meta", `¥${Number(t.cost_cny).toFixed(0)} · ${weightDisp}`));
+      } else if (weightDisp) {
+        tdQuote.appendChild(el("span", "sub-meta", `直接报价 · ${weightDisp}`));
       } else {
         tdQuote.appendChild(el("span", "sub-meta", "直接报价"));
       }
@@ -1195,13 +1275,23 @@
       }
 
       const actions = el("div", "ak-actions-inline");
+      const canConfirmVariants = Boolean(
+        (t.status === "WAITING_CONFIRM" || t.status === "FAILED") &&
+        t.result?.mabang_snapshot?.main_sku
+      );
+      if (canConfirmVariants) {
+        const confirmBtn = el("button", "btn btn-primary btn-xs", "确认重价");
+        confirmBtn.type = "button";
+        confirmBtn.addEventListener("click", () => openConfirmVariantsModal(t));
+        actions.appendChild(confirmBtn);
+      }
       if (akUrl) {
         const copyBtn = el("button", "btn btn-primary btn-xs", "复制 AK 链接");
         copyBtn.type = "button";
         copyBtn.addEventListener("click", () => copyText(akUrl, copyBtn));
         actions.appendChild(copyBtn);
       }
-      if (t.status === "QUEUED" || t.status === "PROCESSING") {
+      if (t.status === "QUEUED" || t.status === "PROCESSING" || t.status === "WAITING_CONFIRM") {
         const cancelBtn = el("button", "btn btn-secondary btn-xs", "取消");
         cancelBtn.type = "button";
         cancelBtn.addEventListener("click", () => cancelTask(t.task_id, cancelBtn));
@@ -1378,7 +1468,9 @@
 
     const variantQuotes = Array.isArray(task.result?.variant_quotes) ? task.result.variant_quotes : [];
     const distinctVariantPrices = new Set(variantQuotes.map((v) => Number(v.quote_usd || 0).toFixed(2)));
-    if (variantQuotes.length > 0 && distinctVariantPrices.size > 1) {
+    const distinctVariantWeights = new Set(variantQuotes.filter((v) => v.weight_g != null).map((v) => String(v.weight_g)));
+    if (variantQuotes.length > 0 && (distinctVariantPrices.size > 1 || distinctVariantWeights.size > 1)) {
+      const hasPerVarWeight = variantQuotes.some((v) => v.weight_g != null && Number(v.weight_g) > 0);
       body.appendChild(el("p", "detail-label", `各规格分开报价（共 ${variantQuotes.length} 个规格 / ${distinctVariantPrices.size} 档价）`));
       const vWrap = el("div", "mini-table-wrap");
       vWrap.style.maxHeight = "240px";
@@ -1386,7 +1478,10 @@
       const vTbl = el("table", "mini-table");
       const vThead = el("thead");
       const vHtr = el("tr");
-      for (const h of ["规格 / SKU", "1688价(¥)", "含快递(¥)", "AK售价($)"]) {
+      const vHeaders = hasPerVarWeight
+        ? ["规格 / SKU", "1688价(¥)", "含快递(¥)", "重量(g)", "AK售价($)"]
+        : ["规格 / SKU", "1688价(¥)", "含快递(¥)", "AK售价($)"];
+      for (const h of vHeaders) {
         const th = el("th", "", h);
         th.scope = "col";
         vHtr.appendChild(th);
@@ -1403,7 +1498,11 @@
         r.appendChild(el("td", "", label));
         r.appendChild(el("td", "mono", Number(vq.cost_cny || 0).toFixed(2)));
         r.appendChild(el("td", "mono", Number(vq.total_cost_cny || 0).toFixed(2)));
-        r.appendChild(el("td", "mono", `$${Number(vq.quote_usd || 0).toFixed(2)}`));
+        if (hasPerVarWeight) {
+          r.appendChild(el("td", "mono", vq.weight_g != null ? `${Number(vq.weight_g)}g` : "-"));
+        }
+        const priceSuffix = vq.manual_price ? " (手改)" : "";
+        r.appendChild(el("td", "mono", `$${Number(vq.quote_usd || 0).toFixed(2)}${priceSuffix}`));
         vTb.appendChild(r);
       }
       vTbl.appendChild(vTb);
@@ -1460,6 +1559,465 @@
     }
 
     els.detailDialog.showModal();
+  }
+
+  // ---------------- Confirm Per-Variant Weights & Prices Modal ----------------
+  const confirmModalState = {
+    task: null,
+    rows: [],
+    groupDim: -1,
+    grouped: true,
+    calcTimer: null,
+    calcSeq: 0,
+  };
+
+  function detectWeightGroupDim(variants) {
+    if (!Array.isArray(variants) || variants.length < 2) return -1;
+    const minCols = Math.min(...variants.map((v) => (Array.isArray(v.attrs) ? v.attrs.length : 0)));
+    if (minCols < 2) return -1;
+
+    const sizeRe = /\d+\s*[\*x×]\s*\d+|\d+\s*(?:cm|mm|m|kg|g|ml|l|pcs|个|件|套|双|支|片|包|盒)\b|^(?:xxs|xs|s|m|l|xl|2xl|3xl|4xl|5xl)$/i;
+    let bestDim = -1;
+    let bestScore = -1;
+
+    for (let col = 0; col < minCols; col++) {
+      const groups = new Map();
+      let sizeHits = 0;
+      for (const v of variants) {
+        const key = String(v.attrs[col] || "").trim();
+        if (!key) continue;
+        if (sizeRe.test(key)) sizeHits++;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(v);
+      }
+      const gCount = groups.size;
+      if (gCount < 1 || gCount >= variants.length) continue;
+
+      // Higher score if all items within each group share identical 1688 cost (e.g. Color varies, Size drives cost & weight)
+      let uniformCostGroups = 0;
+      let distinctGroupCosts = new Set();
+      for (const list of groups.values()) {
+        const costs = new Set(list.map((x) => Number(x.cost_cny || 0).toFixed(2)));
+        if (costs.size === 1) uniformCostGroups++;
+        for (const c of costs) distinctGroupCosts.add(c);
+      }
+      const attrName = String(variants[0]?.attr_names?.[col] || "").toLowerCase();
+      const nameBonus = /size|尺码|尺寸|规格|重量|weight|数量|套装|pack/.test(attrName) ? 30 : 0;
+      const colorPenalty = /color|colour|颜色/.test(attrName) ? -25 : 0;
+      const sizeBonus = (sizeHits / variants.length) * 40;
+      const costAlignBonus = (uniformCostGroups / gCount) * 35 + (distinctGroupCosts.size > 1 ? 15 : 0);
+      const score = nameBonus + colorPenalty + sizeBonus + costAlignBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDim = col;
+      }
+    }
+    return bestDim;
+  }
+
+  function buildConfirmDisplayGroups() {
+    const { rows, groupDim, grouped } = confirmModalState;
+    if (!grouped || groupDim < 0) {
+      return rows.map((r, idx) => {
+        const attrsText = Array.isArray(r.attrs) && r.attrs.length ? r.attrs.join(" / ") : "";
+        return {
+          key: `row:${idx}`,
+          title: attrsText || r.sku || `规格 #${idx + 1}`,
+          sub: r.sku || "",
+          indices: [idx],
+        };
+      });
+    }
+    const map = new Map();
+    rows.forEach((r, idx) => {
+      const k = String((r.attrs && r.attrs[groupDim]) || r.sku || `#${idx + 1}`);
+      if (!map.has(k)) {
+        map.set(k, { key: `grp:${k}`, title: k, indices: [], others: new Set() });
+      }
+      const g = map.get(k);
+      g.indices.push(idx);
+      if (Array.isArray(r.attrs)) {
+        r.attrs.forEach((a, ci) => {
+          if (ci !== groupDim && a) g.others.add(a);
+        });
+      }
+    });
+    return Array.from(map.values()).map((g) => {
+      const othersArr = Array.from(g.others);
+      const sub = othersArr.length > 0
+        ? `含 ${g.indices.length} 个规格 (${othersArr.slice(0, 4).join("、")}${othersArr.length > 4 ? "等" : ""})`
+        : `含 ${g.indices.length} 个规格`;
+      return { key: g.key, title: g.title, sub, indices: g.indices };
+    });
+  }
+
+  function updateConfirmSummary() {
+    if (!els.confirmSummary) return;
+    const rows = confirmModalState.rows;
+    const validUsd = rows.map((r) => parseFloat(r.quote_usd)).filter((x) => Number.isFinite(x) && x > 0);
+    const validW = rows.map((r) => parseFloat(r.weight_g)).filter((x) => Number.isFinite(x) && x > 0);
+    const parts = [`共 ${rows.length} 个规格`];
+    if (validUsd.length > 0) {
+      const mn = Math.min(...validUsd);
+      const mx = Math.max(...validUsd);
+      parts.push(mn === mx ? `售价 $${mn.toFixed(2)}` : `售价 $${mn.toFixed(2)}~$${mx.toFixed(2)}`);
+    }
+    if (validW.length > 0) {
+      const mnW = Math.min(...validW);
+      const mxW = Math.max(...validW);
+      parts.push(mnW === mxW ? `${mnW}g` : `${mnW}~${mxW}g`);
+    }
+    const missingCount = rows.filter((r) => !(parseFloat(r.weight_g) > 0) || !(parseFloat(r.quote_usd) > 0)).length;
+    if (missingCount > 0) {
+      parts.push(`待补齐 ${missingCount} 项`);
+    }
+    els.confirmSummary.textContent = parts.join(" · ");
+  }
+
+  async function recalcConfirmRows(targetIndices) {
+    const task = confirmModalState.task;
+    if (!task) return;
+    const rows = confirmModalState.rows;
+    const expressFee = Number(task.domestic_shipping_cny || 0);
+    const seq = ++confirmModalState.calcSeq;
+
+    const toCalc = [];
+    for (const idx of targetIndices) {
+      const r = rows[idx];
+      if (!r || r.manual_price) continue;
+      const c = parseFloat(r.cost_cny);
+      const w = parseFloat(r.weight_g);
+      if (!Number.isFinite(c) || c < 0 || !Number.isFinite(w) || w <= 0) {
+        r.quote_usd = "";
+        r.overweight = false;
+        r.calc_error = "";
+        continue;
+      }
+      toCalc.push({ idx, cost_cny: Number((c + expressFee).toFixed(2)), weight_g: w });
+    }
+
+    if (toCalc.length > 0) {
+      try {
+        const res = await fetch("/api/quote/calculate-batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({
+            items: toCalc.map((x) => ({ cost_cny: x.cost_cny, weight_g: x.weight_g })),
+            exchange_rate: Number(task.exchange_rate || 6.8),
+            margin_pct: Number(task.margin_pct ?? 20),
+            country: task.country || "巴西",
+            preference: task.preference || "Aliexpress 普货",
+          }),
+        });
+        if (seq !== confirmModalState.calcSeq) return;
+        if (res.ok) {
+          const data = await res.json();
+          const results = Array.isArray(data.results) ? data.results : [];
+          toCalc.forEach((item, pos) => {
+            const r = rows[item.idx];
+            if (!r || r.manual_price) return;
+            const out = results[pos];
+            if (out && out.ok) {
+              r.quote_usd = Number(out.quote_usd).toFixed(2);
+              r.freight_cny = out.freight_cny;
+              r.overweight = false;
+              r.calc_error = "";
+            } else {
+              r.quote_usd = "";
+              r.overweight = Boolean(out?.overweight);
+              r.calc_error = out?.error || "计算失败";
+            }
+          });
+        }
+      } catch {
+        // Keep previous state on transient fetch glitch
+      }
+    }
+    syncConfirmRowDomValues();
+    updateConfirmSummary();
+  }
+
+  function scheduleRecalcConfirm(indices) {
+    clearTimeout(confirmModalState.calcTimer);
+    confirmModalState.calcTimer = setTimeout(() => {
+      recalcConfirmRows(indices);
+    }, 150);
+  }
+
+  function syncConfirmRowDomValues() {
+    if (!els.confirmTbody) return;
+    const groups = buildConfirmDisplayGroups();
+    const trs = Array.from(els.confirmTbody.querySelectorAll("tr"));
+    groups.forEach((g, gIdx) => {
+      const tr = trs[gIdx];
+      if (!tr) return;
+      const rep = confirmModalState.rows[g.indices[0]];
+      if (!rep) return;
+      const pInp = tr.querySelector('input[data-col="price"]');
+      const metaLine = tr.querySelector(".cv-meta-line");
+      if (pInp && document.activeElement !== pInp) {
+        pInp.value = rep.quote_usd !== "" && rep.quote_usd != null ? String(rep.quote_usd) : "";
+      }
+      if (pInp) {
+        pInp.classList.toggle("is-missing", !(parseFloat(rep.quote_usd) > 0));
+      }
+      if (metaLine) {
+        renderConfirmPriceMeta(metaLine, g, rep);
+      }
+    });
+  }
+
+  function renderConfirmPriceMeta(metaLine, group, rep) {
+    metaLine.replaceChildren();
+    if (rep.manual_price) {
+      metaLine.appendChild(el("span", "cv-tag-manual", "已手改"));
+      const resetBtn = el("button", "cv-reset-btn", "恢复自动");
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", () => {
+        for (const i of group.indices) {
+          confirmModalState.rows[i].manual_price = false;
+        }
+        recalcConfirmRows(group.indices);
+      });
+      metaLine.appendChild(resetBtn);
+    } else if (rep.overweight) {
+      metaLine.appendChild(el("span", "cv-tag-warn", `超${state.maxWeightG}g，请直接手填$`));
+    } else if (rep.calc_error) {
+      metaLine.appendChild(el("span", "cv-tag-warn", rep.calc_error));
+    } else if (rep.freight_cny != null && parseFloat(rep.quote_usd) > 0) {
+      metaLine.appendChild(document.createTextNode(`自动算价 · 运费¥${Number(rep.freight_cny).toFixed(2)}`));
+    } else {
+      metaLine.appendChild(document.createTextNode("填重量后自动计算，也可直接改"));
+    }
+  }
+
+  function renderConfirmVariantsTable() {
+    if (!els.confirmTbody) return;
+    const groups = buildConfirmDisplayGroups();
+    const frag = document.createDocumentFragment();
+
+    for (const g of groups) {
+      const rep = confirmModalState.rows[g.indices[0]];
+      const tr = document.createElement("tr");
+
+      // Col 1: Spec / SKU
+      const tdSpec = el("td");
+      tdSpec.appendChild(el("span", "cv-spec-title", g.title));
+      if (g.sub) tdSpec.appendChild(el("span", "cv-spec-sub mono", g.sub));
+      tr.appendChild(tdSpec);
+
+      // Col 2: 1688 Purchase Cost (CNY) - Left Input
+      const tdCost = el("td");
+      const costInp = document.createElement("input");
+      costInp.type = "text";
+      costInp.inputMode = "decimal";
+      costInp.className = "cv-input";
+      costInp.dataset.col = "cost";
+      costInp.placeholder = "进货价";
+      costInp.value = rep.cost_cny !== "" && rep.cost_cny != null ? String(rep.cost_cny) : "";
+      costInp.addEventListener("input", () => {
+        const val = costInp.value.trim();
+        for (const i of g.indices) {
+          confirmModalState.rows[i].cost_cny = val;
+        }
+        costInp.classList.toggle("is-missing", val === "" || !(parseFloat(val) >= 0));
+        scheduleRecalcConfirm(g.indices);
+      });
+      tdCost.appendChild(costInp);
+      tr.appendChild(tdCost);
+
+      // Col 3: Weight (g) - Left Input
+      const tdWeight = el("td");
+      const wInp = document.createElement("input");
+      wInp.type = "text";
+      wInp.inputMode = "decimal";
+      wInp.className = "cv-input";
+      wInp.dataset.col = "weight";
+      wInp.placeholder = "填克重(g)";
+      wInp.value = rep.weight_g !== "" && rep.weight_g != null ? String(rep.weight_g) : "";
+      wInp.classList.toggle("is-missing", !(parseFloat(wInp.value) > 0));
+      wInp.addEventListener("input", () => {
+        const val = wInp.value.trim();
+        for (const i of g.indices) {
+          confirmModalState.rows[i].weight_g = val;
+        }
+        wInp.classList.toggle("is-missing", !(parseFloat(val) > 0));
+        scheduleRecalcConfirm(g.indices);
+      });
+      tdWeight.appendChild(wInp);
+      tr.appendChild(tdWeight);
+
+      // Col 4: AK Price ($) - Right Live Quote + Direct Manual Override
+      const tdPrice = el("td");
+      const pWrap = el("div", "cv-price-cell");
+      const pRow = el("div", "cv-price-row");
+      const pInp = document.createElement("input");
+      pInp.type = "text";
+      pInp.inputMode = "decimal";
+      pInp.className = "cv-input";
+      pInp.dataset.col = "price";
+      pInp.placeholder = "美元售价";
+      pInp.value = rep.quote_usd !== "" && rep.quote_usd != null ? String(rep.quote_usd) : "";
+      pInp.classList.toggle("is-missing", !(parseFloat(pInp.value) > 0));
+      const metaLine = el("div", "cv-meta-line");
+      renderConfirmPriceMeta(metaLine, g, rep);
+      pInp.addEventListener("input", () => {
+        const val = pInp.value.trim();
+        for (const i of g.indices) {
+          confirmModalState.rows[i].quote_usd = val;
+          confirmModalState.rows[i].manual_price = true;
+          confirmModalState.rows[i].overweight = false;
+          confirmModalState.rows[i].calc_error = "";
+        }
+        pInp.classList.toggle("is-missing", !(parseFloat(val) > 0));
+        renderConfirmPriceMeta(metaLine, g, confirmModalState.rows[g.indices[0]]);
+        updateConfirmSummary();
+      });
+      pRow.appendChild(pInp);
+      pWrap.appendChild(pRow);
+      pWrap.appendChild(metaLine);
+      tdPrice.appendChild(pWrap);
+      tr.appendChild(tdPrice);
+
+      frag.appendChild(tr);
+    }
+
+    els.confirmTbody.replaceChildren(frag);
+    updateConfirmSummary();
+  }
+
+  async function openConfirmVariantsModal(task) {
+    if (!els.confirmDialog || !task) return;
+    clearAlert(els.confirmFeedback);
+    const srcVariants = Array.isArray(task.result?.pending_variants) && task.result.pending_variants.length
+      ? task.result.pending_variants
+      : (Array.isArray(task.result?.variant_quotes) ? task.result.variant_quotes : []);
+
+    confirmModalState.task = task;
+    confirmModalState.rows = srcVariants.map((v) => ({
+      sku: String(v.sku || "").trim(),
+      attrs: Array.isArray(v.attrs) ? v.attrs.slice() : [],
+      attr_names: Array.isArray(v.attr_names) ? v.attr_names.slice() : [],
+      cost_cny: v.cost_cny != null ? String(v.cost_cny) : "",
+      weight_g: v.weight_g != null && Number(v.weight_g) > 0 ? String(v.weight_g) : "",
+      quote_usd: v.quote_usd != null && Number(v.quote_usd) > 0 ? Number(v.quote_usd).toFixed(2) : "",
+      manual_price: Boolean(v.manual_price),
+      freight_cny: v.freight_cny ?? null,
+      overweight: false,
+      calc_error: "",
+    }));
+    confirmModalState.groupDim = detectWeightGroupDim(confirmModalState.rows);
+    confirmModalState.grouped = confirmModalState.groupDim >= 0;
+
+    els.confirmTitle.textContent = `确认各规格重量与价格 · ${task.task_id}`;
+    els.confirmHero.replaceChildren();
+    const hero = el("div", "detail-product-hero");
+    const heroThumb = taskThumbPath(task);
+    if (heroThumb) {
+      const img = el("img", "detail-hero-img");
+      img.src = heroThumb;
+      img.alt = task.product_title || task.translated_title || task.task_id;
+      hero.appendChild(img);
+    }
+    const meta = el("div", "detail-hero-meta");
+    meta.appendChild(el("p", "detail-hero-title", task.product_title || task.translated_title || task.main_sku || task.task_id));
+    const feeVal = Number(task.domestic_shipping_cny || 0);
+    const subBits = [
+      task.main_sku ? `SKU: ${task.main_sku}` : "",
+      `国内快递 +¥${feeVal}`,
+      `利润率 ${task.margin_pct ?? 20}%`,
+      `线路 ${task.preference || "Aliexpress 普货"}`,
+    ].filter(Boolean);
+    meta.appendChild(el("p", "detail-hero-sub mono", subBits.join(" · ")));
+    hero.appendChild(meta);
+    els.confirmHero.appendChild(hero);
+
+    if (els.confirmGroupWrap && els.confirmGroupToggle && els.confirmGroupLabel) {
+      if (confirmModalState.groupDim >= 0) {
+        const groups = buildConfirmDisplayGroups();
+        const dimName = confirmModalState.rows[0]?.attr_names?.[confirmModalState.groupDim] || "尺寸/规格";
+        els.confirmGroupWrap.hidden = false;
+        els.confirmGroupToggle.checked = true;
+        els.confirmGroupLabel.textContent = `按「${dimName}」智能分组（${confirmModalState.rows.length} 个 SKU → ${groups.length} 行）`;
+      } else {
+        els.confirmGroupWrap.hidden = true;
+        els.confirmGroupToggle.checked = false;
+      }
+    }
+
+    renderConfirmVariantsTable();
+    els.confirmDialog.showModal();
+
+    // Immediately calculate quotes for all variants that already have a prefilled weight from Mabang
+    const allIndices = confirmModalState.rows.map((_, i) => i);
+    await recalcConfirmRows(allIndices);
+  }
+
+  async function submitConfirmedVariants() {
+    const task = confirmModalState.task;
+    if (!task) return;
+    clearAlert(els.confirmFeedback);
+    const rows = confirmModalState.rows;
+    const payloadVariants = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const label = (r.attrs && r.attrs.length ? r.attrs.join(" / ") : r.sku) || `第 ${i + 1} 行`;
+      const costNum = parseFloat(r.cost_cny);
+      const weightNum = parseFloat(r.weight_g);
+      const priceNum = parseFloat(r.quote_usd);
+      if (!Number.isFinite(costNum) || costNum < 0) {
+        showAlert(els.confirmFeedback, "error", `${label} 缺少有效的 1688 进货价`);
+        return;
+      }
+      if (!Number.isFinite(weightNum) || weightNum <= 0) {
+        showAlert(els.confirmFeedback, "error", `${label} 请填写大于 0 的重量(g)`);
+        return;
+      }
+      if (!Number.isFinite(priceNum) || priceNum <= 0) {
+        showAlert(
+          els.confirmFeedback,
+          "error",
+          weightNum > state.maxWeightG
+            ? `${label} 重量超过 ${state.maxWeightG}g，请在右侧直接手填 AK 售价($)`
+            : `${label} 缺少有效的 AK 售价($)`
+        );
+        return;
+      }
+      payloadVariants.push({
+        sku: r.sku,
+        attrs: r.attrs,
+        attr_names: r.attr_names,
+        cost_cny: Number(costNum.toFixed(2)),
+        weight_g: Number(weightNum.toFixed(2)),
+        quote_usd: Number(priceNum.toFixed(2)),
+        manual_price: Boolean(r.manual_price),
+      });
+    }
+
+    els.btnConfirmSubmit.disabled = true;
+    const origTxt = els.btnConfirmSubmit.textContent;
+    els.btnConfirmSubmit.textContent = "提交中...";
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(task.task_id)}/confirm-variants`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ variants: payloadVariants }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showAlert(els.confirmFeedback, "error", data.error || "提交失败");
+        return;
+      }
+      if (data.task) upsertTask(data.task);
+      els.confirmDialog.close();
+      showToast("已确认重价，开始上架 AK", `任务 ${task.task_id}（跳过马帮，按 ${payloadVariants.length} 个规格写入价格与重量）`, "success");
+      await fetchTasks();
+    } catch (err) {
+      showAlert(els.confirmFeedback, "error", `提交失败: ${err.message}`);
+    } finally {
+      els.btnConfirmSubmit.disabled = false;
+      els.btnConfirmSubmit.textContent = origTxt;
+    }
   }
 
   async function cancelTask(taskId, btn) {
@@ -1577,7 +2135,13 @@
           return;
         }
         upsertTask(payload.task);
-        if (payload.event === "completed" && payload.task) {
+        if (payload.event === "waiting_confirm" && payload.task) {
+          showToast(
+            `任务 ${payload.task.task_id} 待确认重价`,
+            `马帮已完成，点击「确认重价」填各规格重量后自动上架 AK`,
+            "info"
+          );
+        } else if (payload.event === "completed" && payload.task) {
           const url = payload.task.ak_frontend_url || payload.task.ak_direct_url || "";
           showToast(
             `任务 ${payload.task.task_id} 已上架`,
@@ -1684,6 +2248,21 @@
         state.ownerFilter = els.ownerFilter.value || "ALL";
         renderTasks();
       });
+    }
+
+    if (els.confirmGroupToggle) {
+      els.confirmGroupToggle.addEventListener("change", () => {
+        confirmModalState.grouped = Boolean(els.confirmGroupToggle.checked);
+        renderConfirmVariantsTable();
+      });
+    }
+    if (els.btnConfirmCancel) {
+      els.btnConfirmCancel.addEventListener("click", () => {
+        if (els.confirmDialog?.open) els.confirmDialog.close();
+      });
+    }
+    if (els.btnConfirmSubmit) {
+      els.btnConfirmSubmit.addEventListener("click", submitConfirmedVariants);
     }
 
     els.manualForm.addEventListener("submit", handleManualSubmit);

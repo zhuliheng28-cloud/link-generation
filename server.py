@@ -43,6 +43,7 @@ from quote_engine import (
     generate_batch_template_csv_utf8_bom,
     generate_batch_template_xlsx_bytes,
     load_rate_table,
+    normalize_country,
     parse_uploaded_file,
 )
 from storage import TaskStore
@@ -298,7 +299,13 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
         weight_raw = raw.get("weight_kg")
         weight_unit = "kg"
 
-    auto_source_cost = bool(raw.get("auto_source_cost")) or str(raw.get("quote_mode") or "").strip().lower() == "auto_source"
+    raw_mode = str(raw.get("quote_mode") or "").strip().lower()
+    confirm_variants = bool(raw.get("confirm_variants")) or raw_mode == "auto_source_confirm"
+    auto_source_cost = (
+        bool(raw.get("auto_source_cost"))
+        or raw_mode == "auto_source"
+        or confirm_variants
+    )
     raw_express = raw.get("domestic_shipping_cny")
     if raw_express is not None and str(raw_express).strip() != "":
         domestic_shipping_cny = round(_finite_float(raw_express, "国内快递费"), 2)
@@ -332,6 +339,21 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
         channel = str(raw.get("channel") or "已算好报价")
         logistics_attr = str(raw.get("logistics_attr") or preference)
         quote_source = str(raw.get("quote_source") or "direct_quote")
+    elif confirm_variants:
+        table = load_rate_table()
+        norm_country = normalize_country(country)
+        if norm_country not in table["countries"]:
+            raise ValueError(f"报价表暂不支持国家 '{country}'（支持: {', '.join(table['countries'])}）")
+        cost_cny = None
+        quote_usd = 0.0
+        freight_cny = None
+        profit_cny = None
+        channel = preference
+        logistics_attr = ""
+        weight_g = None
+        weight_kg = None
+        country = norm_country
+        quote_source = "auto_1688_confirm_pending"
     elif auto_source_cost and (cost_raw is None or str(cost_raw).strip() == ""):
         if weight_raw is None or str(weight_raw).strip() == "":
             raise ValueError("自动获取1688价格模式请填写产品重量")
@@ -604,7 +626,7 @@ def create_app(
             scheduled_auto_retry = False
             try:
                 task = task_store.get_task(task_id)
-                if not task or task["status"] in ("SUCCESS", "CANCELLED") or task_id in cancelled_ids:
+                if not task or task["status"] in ("SUCCESS", "CANCELLED", "WAITING_CONFIRM") or task_id in cancelled_ids:
                     cancelled_ids.discard(task_id)
                     continue
 
@@ -800,8 +822,15 @@ def create_app(
                         "fallback_usd": max_usd,
                     }
 
-                auto_fetch_cost = (
-                    task.get("quote_source") == "auto_1688_pending"
+                existing_res = task.get("result") if isinstance(task.get("result"), dict) else {}
+                is_stage2_resume = bool(
+                    existing_res.get("confirmed_ready")
+                    and isinstance(existing_res.get("mabang_snapshot"), dict)
+                    and existing_res["mabang_snapshot"].get("main_sku")
+                )
+                stop_before_ak = (not is_stage2_resume) and (task.get("quote_source") == "auto_1688_confirm_pending")
+                auto_fetch_cost = (not is_stage2_resume) and (
+                    task.get("quote_source") in ("auto_1688_pending", "auto_1688_confirm_pending")
                     or (float(task.get("quote_usd") or 0) <= 0 and task.get("cost_cny") is None)
                 )
                 runner_kwargs: Dict[str, Any] = {
@@ -824,6 +853,12 @@ def create_app(
                         runner_kwargs["weight_g"] = float(task["weight_g"]) if task.get("weight_g") is not None else None
                     if "auto_fetch_cost" in sig.parameters or has_var_kw:
                         runner_kwargs["auto_fetch_cost"] = auto_fetch_cost
+                    if "stop_before_ak" in sig.parameters or has_var_kw:
+                        runner_kwargs["stop_before_ak"] = stop_before_ak
+                    if is_stage2_resume and ("resume_mabang_result" in sig.parameters or has_var_kw):
+                        runner_kwargs["resume_mabang_result"] = existing_res["mabang_snapshot"]
+                    if is_stage2_resume and ("confirmed_variants" in sig.parameters or has_var_kw):
+                        runner_kwargs["confirmed_variants"] = existing_res.get("variant_quotes") or []
                     if "on_metadata" in sig.parameters or has_var_kw:
                         runner_kwargs["on_metadata"] = on_metadata
                     if "on_source_cost" in sig.parameters or has_var_kw:
@@ -856,6 +891,27 @@ def create_app(
                     meta_task = await _apply_task_metadata(task_id, img_url=final_img, title=final_title, emit_sse=False)
                     if meta_task:
                         task = meta_task
+
+                # Stage 1 pause: release worker slot cleanly and wait for user to confirm per-variant weights & prices
+                if result.get("status") == "WAITING_CONFIRM":
+                    pending_vars = result.get("pending_variants") or []
+                    pos_costs = [float(v["cost_cny"]) for v in pending_vars if isinstance(v, dict) and float(v.get("cost_cny") or 0) > 0]
+                    min_src_c = min(pos_costs) if pos_costs else result.get("source_cost_cny")
+                    retry_counts.pop(task_id, None)
+                    waiting_task = task_store.update_task(
+                        task_id,
+                        status="WAITING_CONFIRM",
+                        main_sku=result.get("main_sku") or "",
+                        translated_title=result.get("translated_title") or "",
+                        source_cost_cny=min_src_c,
+                        result_json=json.dumps(result, ensure_ascii=False),
+                        stage_message=f"马帮采集完成（共 {len(pending_vars)} 个规格），请点击「确认重价」填重量并上架",
+                        error=None,
+                    )
+                    if waiting_task:
+                        await broadcast_event("waiting_confirm", waiting_task)
+                        print(f"[Mac-Terminal] [WAIT_CONFIRM] [工位#{worker_slot + 1}] 任务 [{task_id}] SKU={waiting_task.get('main_sku')} 共 {len(pending_vars)} 规格，等待确认重量与价格")
+                    continue
 
                 # Refresh task after any on_source_cost / on_variant_costs / on_metadata updates before exporting quote workbook
                 if latest_variant_data:
@@ -1061,6 +1117,57 @@ def create_app(
         except Exception as e:
             return json_utf8({"error": str(e)}, status=400)
 
+    async def handle_quote_calculate_batch(request: web.Request) -> web.Response:
+        """Batch quote preview for the per-variant weight/price confirmation modal (1 round-trip)."""
+        try:
+            body = await request.json()
+            items = body.get("items")
+            if not isinstance(items, list):
+                return json_utf8({"error": "items 必须是数组"}, status=400)
+            ex_rate = _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率")
+            m_pct = _finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率")
+            ctry = str(body.get("country") or "巴西")
+            pref = str(body.get("preference") or "Aliexpress 普货")
+            max_g = float(load_rate_table().get("max_weight_g") or 2000.0)
+            results: List[Dict[str, Any]] = []
+            for it in items[:200]:
+                if not isinstance(it, dict):
+                    results.append({"ok": False, "error": "无效条目"})
+                    continue
+                try:
+                    c_val = _finite_float(it.get("cost_cny"), "成本")
+                    w_val = _finite_float(it.get("weight_g"), "重量")
+                    if c_val < 0 or w_val <= 0:
+                        raise ValueError("成本须 ≥ 0 且重量须 > 0")
+                    calc = calculate_quote(
+                        cost_cny=c_val,
+                        weight_value=w_val,
+                        weight_unit="g",
+                        exchange_rate=ex_rate,
+                        margin_pct=m_pct,
+                        country=ctry,
+                        preference=pref,
+                    )
+                    rec = calc["recommended"]
+                    results.append({
+                        "ok": True,
+                        "quote_usd": round(float(rec["quote_usd"]), 2),
+                        "freight_cny": round(float(rec["freight_cny"]), 2),
+                        "profit_cny": round(float(rec["profit_cny"]), 2),
+                        "channel": rec["channel"],
+                        "logistics_attr": rec["logistics_attr"],
+                    })
+                except Exception as exc:
+                    overweight = False
+                    try:
+                        overweight = float(it.get("weight_g") or 0) > max_g
+                    except (TypeError, ValueError):
+                        pass
+                    results.append({"ok": False, "overweight": overweight, "error": str(exc)})
+            return json_utf8({"results": results, "max_weight_g": max_g})
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
     async def handle_export_preview_xlsx(request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -1236,6 +1343,8 @@ def create_app(
             return json_utf8({"error": "未找到任务"}, status=404)
         if task["status"] == "PROCESSING":
             return json_utf8({"error": "任务正在执行中，无需重复提交"}, status=409)
+        if task["status"] == "WAITING_CONFIRM":
+            return json_utf8({"error": "该任务正在等待确认各规格重量与价格，请点击「确认重价」"}, status=409)
         app[KEY_RUNTIME]["cancelled_ids"].discard(task_id)
         app[KEY_RUNTIME]["auto_retry_counts"].pop(task_id, None)
         updated = task_store.requeue_task(task_id)
@@ -1244,6 +1353,163 @@ def create_app(
             await broadcast_event("progress", updated)
         return json_utf8({"code": 200, "task": updated})
 
+    async def handle_confirm_variants(request: web.Request) -> web.Response:
+        """Accept user-confirmed per-variant weights & prices and resume directly to AK publishing."""
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        existing_res = task.get("result") if isinstance(task.get("result"), dict) else {}
+        mabang_snap = existing_res.get("mabang_snapshot") if isinstance(existing_res.get("mabang_snapshot"), dict) else None
+        if task["status"] not in ("WAITING_CONFIRM", "FAILED") or not mabang_snap or not mabang_snap.get("main_sku"):
+            return json_utf8({"error": "当前任务不在待确认重价状态，无法提交规格重价"}, status=409)
+
+        try:
+            body = await request.json()
+            raw_variants = body.get("variants")
+            if not isinstance(raw_variants, list) or len(raw_variants) == 0:
+                raise ValueError("请至少确认一个规格的重量与售价")
+
+            express_fee = round(float(task.get("domestic_shipping_cny") or 0.0), 2)
+            ex_rate = float(task.get("exchange_rate") or 6.8)
+            m_pct = float(task.get("margin_pct") if task.get("margin_pct") is not None else 20.0)
+            ctry = str(task.get("country") or "巴西")
+            pref = str(task.get("preference") or "Aliexpress 普货")
+            max_g = float(load_rate_table().get("max_weight_g") or 2000.0)
+
+            confirmed: List[Dict[str, Any]] = []
+            for idx, v in enumerate(raw_variants):
+                if not isinstance(v, dict):
+                    raise ValueError(f"第 {idx + 1} 行规格数据无效")
+                sku = str(v.get("sku") or "").strip()
+                attrs = [str(a).strip() for a in (v.get("attrs") or []) if str(a).strip()]
+                attr_names = [str(a).strip() for a in (v.get("attr_names") or []) if str(a).strip()]
+                label = " / ".join(attrs) or sku or f"第 {idx + 1} 行"
+
+                cost_cny = round(_finite_float(v.get("cost_cny") if v.get("cost_cny") is not None else 0.0, f"{label} 进货价"), 2)
+                if cost_cny < 0:
+                    raise ValueError(f"{label} 进货价不能为负数")
+                weight_g = round(_finite_float(v.get("weight_g"), f"{label} 重量(g)"), 2)
+                if weight_g <= 0:
+                    raise ValueError(f"{label} 重量(g)必须大于 0")
+                total_cost = round(cost_cny + express_fee, 2)
+                manual_price = bool(v.get("manual_price"))
+
+                if manual_price:
+                    q_usd = round(_finite_float(v.get("quote_usd"), f"{label} AK售价($)"), 2)
+                    if q_usd <= 0:
+                        raise ValueError(f"{label} 手动填写的 AK 售价($)必须大于 0")
+                    freight_cny = None
+                    profit_cny = None
+                    ch_name = pref
+                    log_attr = ""
+                    if weight_g <= max_g:
+                        try:
+                            calc = calculate_quote(
+                                cost_cny=total_cost,
+                                weight_value=weight_g,
+                                weight_unit="g",
+                                exchange_rate=ex_rate,
+                                margin_pct=m_pct,
+                                country=ctry,
+                                preference=pref,
+                            )
+                            rec = calc["recommended"]
+                            freight_cny = round(float(rec["freight_cny"]), 2)
+                            profit_cny = round(q_usd * 0.95 * ex_rate - total_cost - freight_cny, 2)
+                            ch_name = str(rec["channel"])
+                            log_attr = str(rec["logistics_attr"])
+                        except Exception:
+                            pass
+                else:
+                    if weight_g > max_g:
+                        raise ValueError(f"{label} 重量 {weight_g:g}g 超过报价表上限 {max_g:g}g，请直接手填该行的 AK 售价($)")
+                    calc = calculate_quote(
+                        cost_cny=total_cost,
+                        weight_value=weight_g,
+                        weight_unit="g",
+                        exchange_rate=ex_rate,
+                        margin_pct=m_pct,
+                        country=ctry,
+                        preference=pref,
+                    )
+                    rec = calc["recommended"]
+                    q_usd = round(float(rec["quote_usd"]), 2)
+                    freight_cny = round(float(rec["freight_cny"]), 2)
+                    profit_cny = round(float(rec["profit_cny"]), 2)
+                    ch_name = str(rec["channel"])
+                    log_attr = str(rec["logistics_attr"])
+
+                entry: Dict[str, Any] = {
+                    "sku": sku,
+                    "attrs": attrs,
+                    "cost_cny": cost_cny,
+                    "total_cost_cny": total_cost,
+                    "weight_g": weight_g,
+                    "quote_usd": q_usd,
+                    "manual_price": manual_price,
+                    "freight_cny": freight_cny,
+                    "profit_cny": profit_cny,
+                    "channel": ch_name,
+                    "logistics_attr": log_attr,
+                }
+                if attr_names:
+                    entry["attr_names"] = attr_names
+                confirmed.append(entry)
+
+            min_cost = min(x["cost_cny"] for x in confirmed)
+            max_cost = max(x["cost_cny"] for x in confirmed)
+            min_usd = min(x["quote_usd"] for x in confirmed)
+            max_usd = max(x["quote_usd"] for x in confirmed)
+            min_w = min(x["weight_g"] for x in confirmed)
+            max_w = max(x["weight_g"] for x in confirmed)
+            distinct_usd = len({f"{x['quote_usd']:.2f}" for x in confirmed})
+            first_with_freight = next((x for x in confirmed if x.get("freight_cny") is not None), confirmed[0])
+
+            v_range = {
+                "min_cost_cny": min_cost,
+                "max_cost_cny": max_cost,
+                "min_usd": min_usd,
+                "max_usd": max_usd,
+                "min_weight_g": min_w,
+                "max_weight_g": max_w,
+                "distinct_count": distinct_usd,
+                "variant_count": len(confirmed),
+            }
+            merged_res = dict(existing_res)
+            merged_res["pending_variants"] = confirmed
+            merged_res["variant_quotes"] = confirmed
+            merged_res["variant_price_range"] = v_range
+            merged_res["confirmed_ready"] = True
+
+            app[KEY_RUNTIME]["cancelled_ids"].discard(task_id)
+            app[KEY_RUNTIME]["auto_retry_counts"].pop(task_id, None)
+            updated = task_store.update_task(
+                task_id,
+                status="QUEUED",
+                source_cost_cny=min_cost,
+                cost_cny=round(min_cost + express_fee, 2),
+                weight_g=min_w,
+                weight_kg=round(min_w / 1000.0, 4),
+                quote_usd=min_usd,
+                freight_cny=first_with_freight.get("freight_cny"),
+                profit_cny=first_with_freight.get("profit_cny"),
+                channel=first_with_freight.get("channel") or pref,
+                logistics_attr=first_with_freight.get("logistics_attr") or "",
+                quote_source="auto_1688_confirmed",
+                result_json=json.dumps(merged_res, ensure_ascii=False),
+                stage_message=f"已确认 {len(confirmed)} 规格重价 (${min_usd:.2f}~${max_usd:.2f} / {min_w:g}~{max_w:g}g)，排队跳过马帮直接上架 AK...",
+                error=None,
+            )
+            await app[KEY_TASK_QUEUE].put(task_id)
+            if updated:
+                await broadcast_event("progress", updated)
+            return json_utf8({"code": 200, "task": updated})
+        except Exception as e:
+            return json_utf8({"error": str(e)}, status=400)
+
     async def handle_cancel_task(request: web.Request) -> web.Response:
         task_id = os.path.basename(request.match_info["task_id"])
         if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
@@ -1251,7 +1517,7 @@ def create_app(
         task = task_store.get_task(task_id)
         if not task:
             return json_utf8({"error": "未找到任务"}, status=404)
-        if task["status"] not in ("QUEUED", "PROCESSING"):
+        if task["status"] not in ("QUEUED", "PROCESSING", "WAITING_CONFIRM"):
             return json_utf8({"error": "当前任务状态无需取消"}, status=409)
 
         runtime = app[KEY_RUNTIME]
@@ -1466,6 +1732,7 @@ def create_app(
     app.router.add_get("/api/info", handle_info)
     app.router.add_get("/api/quote/config", handle_quote_config)
     app.router.add_post("/api/quote/calculate", handle_quote_calculate)
+    app.router.add_post("/api/quote/calculate-batch", handle_quote_calculate_batch)
     app.router.add_post("/api/quote/export-preview.xlsx", handle_export_preview_xlsx)
     app.router.add_post("/api/quote/parse-file", handle_parse_file)
     app.router.add_post("/api/tasks", handle_create_task)
@@ -1475,6 +1742,7 @@ def create_app(
     app.router.add_delete("/api/tasks/{task_id}", handle_delete_task)
     app.router.add_post("/api/tasks/{task_id}/cancel", handle_cancel_task)
     app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
+    app.router.add_post("/api/tasks/{task_id}/confirm-variants", handle_confirm_variants)
     app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
     app.router.add_get("/api/tasks/{task_id}/thumbnail", handle_task_thumbnail)
     app.router.add_get("/api/tasks/{task_id}/error-screenshot", handle_error_screenshot)

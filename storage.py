@@ -22,6 +22,8 @@ ALLOWED_UPDATE_FIELDS = {
     "cost_cny",
     "source_cost_cny",
     "domestic_shipping_cny",
+    "weight_g",
+    "weight_kg",
     "quote_usd",
     "freight_cny",
     "profit_cny",

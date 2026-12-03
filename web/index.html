@@ -71,6 +71,10 @@
               <span>1688自动取价</span>
             </label>
             <label class="pill-radio">
+              <input type="radio" name="quote_mode" value="auto_source_confirm">
+              <span>自动取价+分变体重量</span>
+            </label>
+            <label class="pill-radio">
               <input type="radio" name="quote_mode" value="auto">
               <span>手动填成本</span>
             </label>
@@ -81,7 +85,7 @@
           </fieldset>
 
           <div id="auto-calc-section" class="calc-box">
-            <div class="grid-2">
+            <div class="grid-2" id="auto-calc-grid">
               <div class="field" id="express-fee-field">
                 <label>国内快递费 <span class="label-note">加到进货价</span></label>
                 <div class="fee-group" role="radiogroup" aria-label="国内快递费">
@@ -110,7 +114,7 @@
                 <div id="cost-error" class="error-msg">请输入非负数字（如 65）。</div>
               </div>
 
-              <div class="field">
+              <div class="field" id="weight-field">
                 <label for="weight-val">重量 <span id="weight-hint" class="label-note mono">0.680kg</span></label>
                 <div class="input-unit-row">
                   <input type="text" inputmode="decimal" id="weight-val" name="weight_val" value="680" required pattern="^\d+(\.\d{1,4})?$" data-error="weight-error">
@@ -133,7 +137,7 @@
                 <button type="button" id="btn-download-preview-xlsx" class="link-btn" hidden>导出报价单</button>
               </div>
               <div class="quote-sub mono" id="preview-profit">国际运费 ¥95.77 · 国内快递 +¥3（按1688价自动算）</div>
-              <details class="clean-accordion channels-disclosure">
+              <details id="channels-disclosure" class="clean-accordion channels-disclosure">
                 <summary>查看其他线路报价</summary>
                 <div class="accordion-body">
                   <div class="mini-table-wrap">
@@ -409,6 +413,44 @@
       </form>
     </div>
     <div id="detail-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Confirm Per-Variant Weights & Prices Modal -->
+  <dialog id="confirm-variants-dialog" class="dialog-wide" closedby="any" aria-labelledby="confirm-variants-title">
+    <div class="dialog-head">
+      <h2 id="confirm-variants-title">确认各规格重量与价格</h2>
+      <form method="dialog">
+        <button type="submit" value="close" class="btn btn-secondary btn-sm" aria-label="关闭弹窗">关闭</button>
+      </form>
+    </div>
+    <div class="dialog-body">
+      <div id="confirm-variants-hero"></div>
+      <div class="confirm-toolbar">
+        <label class="confirm-group-toggle" id="confirm-group-wrap">
+          <input type="checkbox" id="confirm-group-toggle" checked>
+          <span id="confirm-group-label">按规格智能分组</span>
+        </label>
+        <span id="confirm-variants-summary" class="confirm-summary mono"></span>
+      </div>
+      <div class="confirm-table-wrap">
+        <table class="confirm-table">
+          <thead>
+            <tr>
+              <th scope="col">规格 / SKU</th>
+              <th scope="col">1688进货价 (¥)</th>
+              <th scope="col">重量 (g)</th>
+              <th scope="col">AK售价 ($ · 可直改)</th>
+            </tr>
+          </thead>
+          <tbody id="confirm-variants-tbody"></tbody>
+        </table>
+      </div>
+      <div id="confirm-variants-feedback" class="inline-alert" role="status" aria-live="polite" hidden></div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" id="btn-confirm-variants-cancel" class="btn btn-secondary btn-sm">取消</button>
+      <button type="button" id="btn-confirm-variants-submit" class="btn btn-primary btn-sm">确认并上架 AK</button>
+    </div>
   </dialog>
 
   <!-- Toast Notification Region -->

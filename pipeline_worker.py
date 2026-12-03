@@ -528,7 +528,7 @@ def pick_safe_variant_cost_cny(
 def parse_mabang_variant_rows(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Normalize raw rows scraped from Mabang '多属性信息' table into clean
-    [{'sku': str, 'attrs': List[str], 'cost_cny': float}, ...] entries.
+    [{'sku': str, 'attrs': List[str], 'attr_names': List[str], 'cost_cny': float, 'weight_g': Optional[float]}, ...] entries.
     """
     parsed: List[Dict[str, Any]] = []
     for row in raw_rows or []:
@@ -544,13 +544,34 @@ def parse_mabang_variant_rows(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, 
             continue
         if not math.isfinite(cost_val) or cost_val <= 0:
             continue
+        raw_w = row.get("weight_g") if row.get("weight_g") is not None else row.get("weight_raw")
+        weight_val: Optional[float] = None
+        if raw_w is not None and str(raw_w).strip() != "":
+            mw = re.search(r"(\d+(?:\.\d+)?)", str(raw_w).replace(",", ""))
+            if mw:
+                try:
+                    wv = round(float(mw.group(1)), 2)
+                    if math.isfinite(wv) and wv > 0:
+                        weight_val = wv
+                except ValueError:
+                    pass
         sku = str(row.get("sku") or "").strip()
         attrs = [
             re.sub(r"\s+", " ", str(a or "").strip())
             for a in (row.get("attrs") or [])
             if str(a or "").strip()
         ]
-        parsed.append({"sku": sku, "attrs": attrs, "cost_cny": cost_val})
+        attr_names = [
+            re.sub(r"\s+", " ", str(a or "").strip())
+            for a in (row.get("attr_names") or [])
+            if str(a or "").strip()
+        ]
+        entry: Dict[str, Any] = {"sku": sku, "attrs": attrs, "cost_cny": cost_val}
+        if weight_val is not None:
+            entry["weight_g"] = weight_val
+        if attr_names:
+            entry["attr_names"] = attr_names
+        parsed.append(entry)
     return parsed
 
 
@@ -559,11 +580,16 @@ _MABANG_DOM_PAGE_SCRAPE_JS = """() => {
         const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
         const cIdx = ths.findIndex(h => h.includes('成本价'));
         if (cIdx === -1) continue;
+        const wIdx = ths.findIndex(h => h.includes('重量'));
         const picIdx = ths.findIndex(h => h.includes('属性图'));
         const skuIdx = ths.findIndex(h => h.toLowerCase().includes('sku编号') || h.toUpperCase().includes('SKU'));
         const attrIndices = [];
+        const attr_names = [];
         if (picIdx !== -1 && skuIdx !== -1 && skuIdx > picIdx) {
-            for (let i = picIdx + 1; i < skuIdx; i++) attrIndices.push(i);
+            for (let i = picIdx + 1; i < skuIdx; i++) {
+                attrIndices.push(i);
+                attr_names.push((ths[i] || '').replace(/批量修改/g, '').trim() || ('Attr' + (attr_names.length + 1)));
+            }
         }
         const rows = [];
         for (const row of tbl.querySelectorAll('.el-table__body-wrapper .el-table__row')) {
@@ -572,6 +598,11 @@ _MABANG_DOM_PAGE_SCRAPE_JS = """() => {
             if (!cTd) continue;
             const cInp = cTd.querySelector('input');
             const cost_raw = (cInp ? cInp.value : (cTd.innerText || '')).trim();
+            let weight_raw = '';
+            if (wIdx >= 0 && tds[wIdx]) {
+                const wInp = tds[wIdx].querySelector('input');
+                weight_raw = (wInp ? wInp.value : (tds[wIdx].innerText || '')).trim();
+            }
             let sku = '';
             if (skuIdx >= 0 && tds[skuIdx]) {
                 const sInp = tds[skuIdx].querySelector('input');
@@ -583,7 +614,7 @@ _MABANG_DOM_PAGE_SCRAPE_JS = """() => {
                 const aInp = td.querySelector('input');
                 return (aInp ? aInp.value : (td.innerText || '')).trim();
             }).filter(Boolean);
-            rows.push({sku, attrs, cost_raw});
+            rows.push({sku, attrs, attr_names, cost_raw, weight_raw});
         }
         let pg = null;
         let anc = tbl.parentElement;
@@ -621,10 +652,15 @@ async def extract_all_mabang_variants(detail_frame) -> List[Dict[str, Any]]:
                             return pf.productPropert.map(item => {
                                 const sku = String((item && item.sku) || '').trim();
                                 let attrs = [];
+                                let attr_names = [];
                                 if (item && Array.isArray(item.property) && item.property.length > 0) {
-                                    attrs = item.property
-                                        .map(p => String((p && (p.propertyValue ?? p.value)) ?? '').trim())
-                                        .filter(Boolean);
+                                    for (const p of item.property) {
+                                        const v = String((p && (p.propertyValue ?? p.value)) ?? '').trim();
+                                        if (v) {
+                                            attrs.push(v);
+                                            attr_names.push(String((p && (p.propertyName ?? p.name)) ?? '').trim());
+                                        }
+                                    }
                                 } else if (item && item.propertyLabel) {
                                     attrs = String(item.propertyLabel)
                                         .split('||')
@@ -634,7 +670,16 @@ async def extract_all_mabang_variants(detail_frame) -> List[Dict[str, Any]]:
                                 const rawPrice = (item && item.price !== undefined && item.price !== null && String(item.price).trim() !== '')
                                     ? item.price
                                     : ((item && item.costPrice) ?? '');
-                                return {sku, attrs, cost_raw: String(rawPrice).trim()};
+                                const rawWeight = (item && item.weight !== undefined && item.weight !== null && String(item.weight).trim() !== '')
+                                    ? item.weight
+                                    : '';
+                                return {
+                                    sku,
+                                    attrs,
+                                    attr_names,
+                                    cost_raw: String(rawPrice).trim(),
+                                    weight_raw: String(rawWeight).trim(),
+                                };
                             });
                         }
                         cur = cur.$parent;
@@ -757,6 +802,9 @@ async def execute_mabang_pipeline(
     category: str = "自动判断",
     weight_g: Optional[float] = None,
     auto_fetch_cost: bool = False,
+    stop_before_ak: bool = False,
+    resume_mabang_result: Optional[Dict[str, Any]] = None,
+    confirmed_variants: Optional[List[Dict[str, Any]]] = None,
     headless_mabang: bool = False,
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
@@ -766,8 +814,83 @@ async def execute_mabang_pipeline(
     task_id: str = "",
     worker_slot: int = 0,
 ) -> Dict[str, Any]:
-    """全自动采集、翻译、编辑并推送马帮商品，随后同步上架至 AK Dropshipping"""
+    """全自动采集、翻译、编辑并推送马帮商品，随后同步上架至 AK Dropshipping（支持两阶段分变体重量确认断点续跑）"""
     load_local_env()
+    # Stage 2 resume: Mabang already completed & user confirmed per-variant weights/prices -> jump straight to AK
+    if isinstance(resume_mabang_result, dict) and resume_mabang_result.get("main_sku"):
+        main_sku = str(resume_mabang_result.get("main_sku") or "").strip()
+        translated_title = str(resume_mabang_result.get("translated_title") or "").strip()
+        product_image = normalize_product_image_url(resume_mabang_result.get("product_image") or "")
+        product_title = str(resume_mabang_result.get("product_title") or "").strip()
+        raw_info = str(resume_mabang_result.get("raw_info") or "").strip()
+        raw_cat = (category or "").strip()
+        if not raw_cat or raw_cat.lower() in ("自动判断", "自动", "auto"):
+            resolved_category = str(resume_mabang_result.get("resolved_category") or "") or infer_ak_category(raw_info, translated_title)
+        else:
+            resolved_category = raw_cat
+
+        clean_confirmed = [v for v in (confirmed_variants or []) if isinstance(v, dict)]
+        usd_vals = [float(v["quote_usd"]) for v in clean_confirmed if v.get("quote_usd") is not None and float(v["quote_usd"]) > 0]
+        wt_vals = [float(v["weight_g"]) for v in clean_confirmed if v.get("weight_g") is not None and float(v["weight_g"]) > 0]
+        cost_vals = [float(v["cost_cny"]) for v in clean_confirmed if v.get("cost_cny") is not None and float(v["cost_cny"]) >= 0]
+
+        effective_quote_usd = max(usd_vals) if usd_vals else float(quote_usd or 0.0)
+        if effective_quote_usd <= 0:
+            raise RuntimeError("确认后的变体报价无效，请重新填写售价后提交")
+        fallback_weight = max(wt_vals) if wt_vals else weight_g
+        price_str = f"{effective_quote_usd:.2f}"
+        min_usd = min(usd_vals) if usd_vals else effective_quote_usd
+        max_usd = max(usd_vals) if usd_vals else effective_quote_usd
+        price_note = f"多规格分价 ${min_usd:.2f}~${max_usd:.2f}" if min_usd != max_usd else f"报价 ${price_str}"
+        weight_note = (
+            f" / {min(wt_vals):.0f}~{max(wt_vals):.0f}g"
+            if wt_vals and min(wt_vals) != max(wt_vals)
+            else (f" / {float(fallback_weight):.0f}g" if fallback_weight and float(fallback_weight) > 0 else "")
+        )
+        await _notify(on_progress, "AK_START", f"已跳过马帮，按确认后的各规格重价直接上架 AK ({main_sku} · {price_note}{weight_note})...")
+        ak_res = await execute_ak_pipeline(
+            mabang_product_title=translated_title,
+            custom_price=price_str,
+            main_sku=main_sku,
+            shipping_template=shipping_template,
+            category=resolved_category,
+            custom_weight_g=fallback_weight,
+            variant_prices=clean_confirmed or None,
+            headless=headless_ak,
+            on_progress=on_progress,
+            task_id=task_id,
+            worker_slot=worker_slot,
+        )
+        if not product_image and ak_res.get("product_image"):
+            product_image = normalize_product_image_url(ak_res.get("product_image"))
+        v_range = None
+        if clean_confirmed and usd_vals:
+            v_range = {
+                "min_cost_cny": min(cost_vals) if cost_vals else None,
+                "max_cost_cny": max(cost_vals) if cost_vals else None,
+                "min_usd": round(min_usd, 2),
+                "max_usd": round(max_usd, 2),
+                "min_weight_g": round(min(wt_vals), 2) if wt_vals else None,
+                "max_weight_g": round(max(wt_vals), 2) if wt_vals else None,
+                "distinct_count": len({f"{x:.2f}" for x in usd_vals}),
+                "variant_count": len(clean_confirmed),
+            }
+        return {
+            "main_sku": main_sku,
+            "translated_title": translated_title,
+            "product_image": product_image,
+            "product_title": product_title,
+            "source_cost_cny": min(cost_vals) if cost_vals else None,
+            "resolved_quote_usd": round(effective_quote_usd, 2),
+            "variant_quotes": clean_confirmed,
+            "variant_price_range": v_range,
+            "resolved_category": resolved_category,
+            "raw_info": raw_info,
+            "mabang_messages": ["已复用马帮采集结果，跳过马帮直接上架 AK"],
+            "ak_result": ak_res,
+            "status": "SUCCESS",
+        }
+
     collect_url = (DATA_COLLECT_URL or os.getenv("MABANG_COLLECT_URL", "")).strip()
     if not collect_url:
         raise RuntimeError("未配置马帮数据采集地址：请在 .env 中设置 MABANG_COLLECT_URL")
@@ -785,6 +908,7 @@ async def execute_mabang_pipeline(
             category=category,
             weight_g=weight_g,
             auto_fetch_cost=auto_fetch_cost,
+            stop_before_ak=stop_before_ak,
             headless_mabang=headless_mabang,
             headless_ak=headless_ak,
             on_progress=on_progress,
@@ -806,6 +930,7 @@ async def _execute_mabang_pipeline_unlocked(
     category: str,
     weight_g: Optional[float],
     auto_fetch_cost: bool,
+    stop_before_ak: bool,
     headless_mabang: bool,
     headless_ak: bool,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]],
@@ -827,6 +952,7 @@ async def _execute_mabang_pipeline_unlocked(
     product_title = ""
     extracted_source_cost: Optional[float] = None
     effective_quote_usd: float = float(quote_usd or 0.0)
+    extracted_variants_raw: List[Dict[str, Any]] = []
     resolved_variant_prices: List[Dict[str, Any]] = []
     variant_price_range: Optional[Dict[str, Any]] = None
     messages = []
@@ -1279,37 +1405,39 @@ async def _execute_mabang_pipeline_unlocked(
             await click_and_confirm("英文标题")
             await asyncio.sleep(2.5)
 
-            # 按变体提取全部规格（跨分页完整数组）翻译后的属性、生成的 SKU 编号与各自 1688 成本价
-            if auto_fetch_cost:
+            # 按变体提取全部规格（跨分页完整数组）翻译后的属性、生成的 SKU 编号与各自 1688 成本价/原重
+            if auto_fetch_cost or stop_before_ak:
                 try:
                     parsed_variants = await extract_all_mabang_variants(detail_frame)
                     if parsed_variants:
+                        extracted_variants_raw = parsed_variants
                         extracted_source_cost = max(v["cost_cny"] for v in parsed_variants)
-                        if on_variant_costs is not None:
-                            vres = await on_variant_costs(parsed_variants)
-                            if isinstance(vres, dict):
-                                vquotes = vres.get("variant_quotes") or []
-                                if vquotes:
-                                    resolved_variant_prices = vquotes
-                                if vres.get("min_usd") is not None and vres.get("max_usd") is not None:
-                                    variant_price_range = {
-                                        "min_cost_cny": vres.get("min_cost"),
-                                        "max_cost_cny": vres.get("max_cost"),
-                                        "min_usd": vres.get("min_usd"),
-                                        "max_usd": vres.get("max_usd"),
-                                        "distinct_count": vres.get(
-                                            "distinct_usd_count",
-                                            len({f"{float(x['quote_usd']):.2f}" for x in vquotes if x.get("quote_usd")}),
-                                        ),
-                                        "variant_count": len(vquotes),
-                                    }
-                                fb_usd = vres.get("fallback_usd") or vres.get("max_usd")
-                                if fb_usd is not None and float(fb_usd) > 0:
-                                    effective_quote_usd = float(fb_usd)
-                        elif on_source_cost is not None:
-                            resolved_q = await on_source_cost(extracted_source_cost)
-                            if resolved_q is not None and resolved_q > 0:
-                                effective_quote_usd = float(resolved_q)
+                        if not stop_before_ak:
+                            if on_variant_costs is not None:
+                                vres = await on_variant_costs(parsed_variants)
+                                if isinstance(vres, dict):
+                                    vquotes = vres.get("variant_quotes") or []
+                                    if vquotes:
+                                        resolved_variant_prices = vquotes
+                                    if vres.get("min_usd") is not None and vres.get("max_usd") is not None:
+                                        variant_price_range = {
+                                            "min_cost_cny": vres.get("min_cost"),
+                                            "max_cost_cny": vres.get("max_cost"),
+                                            "min_usd": vres.get("min_usd"),
+                                            "max_usd": vres.get("max_usd"),
+                                            "distinct_count": vres.get(
+                                                "distinct_usd_count",
+                                                len({f"{float(x['quote_usd']):.2f}" for x in vquotes if x.get("quote_usd")}),
+                                            ),
+                                            "variant_count": len(vquotes),
+                                        }
+                                    fb_usd = vres.get("fallback_usd") or vres.get("max_usd")
+                                    if fb_usd is not None and float(fb_usd) > 0:
+                                        effective_quote_usd = float(fb_usd)
+                            elif on_source_cost is not None:
+                                resolved_q = await on_source_cost(extracted_source_cost)
+                                if resolved_q is not None and resolved_q > 0:
+                                    effective_quote_usd = float(resolved_q)
                 except Exception:
                     pass
 
@@ -1396,6 +1524,47 @@ async def _execute_mabang_pipeline_unlocked(
         resolved_category = infer_ak_category(target_row_text, translated_title)
     else:
         resolved_category = raw_cat
+
+    # 两阶段分变体重量确认模式：马帮已完成保存与「开发完成」并释放浏览器，暂停等待用户在页面填各规格重量/改价
+    if stop_before_ak:
+        pending_variants = list(extracted_variants_raw)
+        if not pending_variants:
+            single_w = None
+            if isinstance(target_item, dict):
+                try:
+                    w_cand = float(target_item.get("weight") or 0)
+                    if math.isfinite(w_cand) and w_cand > 0:
+                        single_w = round(w_cand, 2)
+                except (TypeError, ValueError):
+                    pass
+            pending_variants = [{
+                "sku": main_sku,
+                "attrs": ["默认规格"],
+                "attr_names": ["规格"],
+                "cost_cny": float(extracted_source_cost or 0.0),
+                **({"weight_g": single_w} if single_w is not None else {}),
+            }]
+        await _notify(on_progress, "WAIT_CONFIRM", f"马帮采集完成 ({main_sku}，共 {len(pending_variants)} 个规格)，请点击「确认重价」填写各规格重量")
+        return {
+            "status": "WAITING_CONFIRM",
+            "main_sku": main_sku,
+            "translated_title": translated_title,
+            "product_image": product_image,
+            "product_title": product_title,
+            "source_cost_cny": extracted_source_cost,
+            "resolved_category": resolved_category,
+            "raw_info": target_row_text[:120].strip(),
+            "mabang_messages": messages + dev_msgs,
+            "pending_variants": pending_variants,
+            "mabang_snapshot": {
+                "main_sku": main_sku,
+                "translated_title": translated_title,
+                "product_image": product_image,
+                "product_title": product_title,
+                "resolved_category": resolved_category,
+                "raw_info": target_row_text[:120].strip(),
+            },
+        }
 
     if auto_fetch_cost and effective_quote_usd <= 0:
         if extracted_source_cost is not None and on_source_cost is not None:
