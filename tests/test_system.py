@@ -1476,11 +1476,14 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.goto(base_url, wait_until="domcontentloaded")
                     await page.locator("#sse-pill[data-state='connected']").wait_for(state="visible", timeout=5000)
 
-                    # Verify default mode is 1688 auto-price with +3 express fee, and fee switch updates preview
+                    # Verify default mode is 1688 auto-price with +3 express fee, cost field hidden, and fee switch updates preview
                     await page.locator("#preview-quote-usd").wait_for(state="visible")
                     await asyncio.sleep(0.4)
                     self.assertTrue(await page.locator('input[name="quote_mode"][value="auto_source"]').is_checked())
                     self.assertTrue(await page.locator('input[name="express_fee"][value="3"]').is_checked())
+                    self.assertTrue(await page.locator("#express-fee-field").is_visible())
+                    self.assertFalse(await page.locator("#cost-cny-field").is_visible())
+                    self.assertFalse(await page.locator("#direct-quote-section").is_visible())
                     self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "自动取价")
                     self.assertIn("+¥3", await page.locator("#preview-profit").inner_text())
                     await page.locator('.fee-pill:has-text("+5元")').click()
@@ -1489,9 +1492,11 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.locator('.fee-pill:has-text("+3元")').click()
                     await asyncio.sleep(0.2)
 
-                    # Switch to manual cost mode and verify live quote calculates $31.11 (Aliexpress 普货)
+                    # Switch to manual cost mode: express fee hidden, cost input visible, live quote $31.11
                     await page.locator('input[name="quote_mode"][value="auto"]').check()
                     await asyncio.sleep(0.4)
+                    self.assertFalse(await page.locator("#express-fee-field").is_visible())
+                    self.assertTrue(await page.locator("#cost-cny-field").is_visible())
                     self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$31.11")
 
                     # Verify weight > 2000g marks aria-invalid=true and clears when valid
