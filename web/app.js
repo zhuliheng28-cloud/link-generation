@@ -46,6 +46,7 @@
     countrySelect: document.getElementById("country-select"),
     channelPref: document.getElementById("channel-pref"),
     directPrice: document.getElementById("direct-price"),
+    directWeightG: document.getElementById("direct-weight-g"),
     shippingTemplate: document.getElementById("shipping-template"),
     akCategory: document.getElementById("ak-category"),
     taskNote: document.getElementById("task-note"),
@@ -615,13 +616,19 @@
 
     const items = urls.map((url) => {
       if (mode === "direct") {
-        return {
+        const directItem = {
           url,
           quote_usd: parseFloat(els.directPrice.value),
           shipping_template: shippingTpl,
           category,
           note,
         };
+        const dw = parseFloat(els.directWeightG?.value || "");
+        if (Number.isFinite(dw) && dw > 0) {
+          directItem.weight_value = dw;
+          directItem.weight_unit = "g";
+        }
+        return directItem;
       }
       return {
         url,

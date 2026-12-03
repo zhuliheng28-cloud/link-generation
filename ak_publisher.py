@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -717,12 +718,46 @@ async def _ensure_ak_frontend_logged_in(
         pass
 
 
+def format_ak_weight_g(weight_g: Optional[float]) -> str:
+    """Format a positive gram weight cleanly for AK '产品参数 -> 重量(g)' batch input."""
+    if weight_g is None:
+        return ""
+    try:
+        val = float(weight_g)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(val) or val <= 0:
+        return ""
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+async def _batch_set_ak_param(page, placeholder: str, value_str: str, timeout_ms: int = 15000) -> bool:
+    """Fill an AK '产品参数' batch input (e.g. '价格' or '重量') and click its adjacent '批量设置' button."""
+    inp = page.locator(f'input[placeholder="{placeholder}"]').first
+    await inp.wait_for(state="visible", timeout=timeout_ms)
+    await inp.click()
+    await inp.fill("")
+    await inp.fill(value_str)
+    await inp.press("Tab")
+    await asyncio.sleep(1.2)
+
+    batch_btn = page.locator(
+        f'.arco-input-number:has(input[placeholder="{placeholder}"]) + button, '
+        f'.arco-input-wrapper:has(input[placeholder="{placeholder}"]) + button'
+    ).first
+    await batch_btn.wait_for(state="visible", timeout=10000)
+    await batch_btn.click()
+    await asyncio.sleep(2.5)
+    return True
+
+
 async def execute_ak_pipeline(
     mabang_product_title: str,
     custom_price: str = "9.99",
     main_sku: str = "",
     shipping_template: str = "普货 包邮",
     category: str = "自动判断",
+    custom_weight_g: Optional[float] = None,
     headless: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     task_id: str = "",
@@ -887,23 +922,21 @@ async def execute_ak_pipeline(
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
-            # 3.3 切换至【产品参数】批量设置报价($)并提交
-            await _notify(on_progress, "AK_PRICE", f"设置 AK 售价为 ${price_str} 并提交...")
+            # 3.3 切换至【产品参数】批量设置报价($)与重量(g)并提交
+            weight_str = format_ak_weight_g(custom_weight_g)
+            param_desc = f"售价 ${price_str}、重量 {weight_str}g" if weight_str else f"售价 ${price_str}"
+            await _notify(on_progress, "AK_PRICE", f"设置 AK {param_desc} 并提交...")
             param_tab = page.locator('.arco-tabs-tab:has-text("产品参数")').first
             await param_tab.click()
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
-            price_input = page.locator('input[placeholder="价格"]').first
-            await price_input.wait_for(state="visible", timeout=15000)
-            await price_input.click()
-            await price_input.fill("")
-            await price_input.fill(price_str)
-            await asyncio.sleep(1.5)
-
-            batch_price_btn = page.locator('.arco-input-number:has(input[placeholder="价格"]) + button, button:has-text("批量设置")').first
-            await batch_price_btn.click()
-            await asyncio.sleep(3)
+            await _batch_set_ak_param(page, "价格", price_str)
+            if weight_str:
+                weight_inp = page.locator('input[placeholder="重量"]').first
+                if await weight_inp.count() > 0:
+                    await _batch_set_ak_param(page, "重量", weight_str)
+                    await _notify(on_progress, "AK_PRICE", f"已批量设置 AK 重量为 {weight_str}g")
 
             await page.mouse.move(720, 450)
             for _ in range(10):
@@ -1025,6 +1058,7 @@ async def execute_ak_pipeline(
                 "status": "SUCCESS",
                 "product_id": product_id or "",
                 "price_usd": price_str,
+                "weight_g": float(custom_weight_g) if weight_str else None,
                 "frontend_url": final_url,
                 "direct_product_url": canonical_url,
                 "product_image": ak_product_image,

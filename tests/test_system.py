@@ -741,6 +741,26 @@ class PipelineHelpersTests(unittest.TestCase):
                 row_img = await ak_publisher.extract_row_product_image(page.locator(".el-table__row").first)
                 self.assertEqual(row_img, "https://cbu01.alicdn.com/img/ibank/row_first.jpg")
 
+                # Verify AK 产品参数 batch price & batch weight(g) formatting and sibling button targeting
+                self.assertEqual(ak_publisher.format_ak_weight_g(680.0), "680")
+                self.assertEqual(ak_publisher.format_ak_weight_g(125.5), "125.5")
+                self.assertEqual(ak_publisher.format_ak_weight_g(None), "")
+                self.assertEqual(ak_publisher.format_ak_weight_g(0), "")
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <div style="display:flex;">
+                        <span class="arco-input-wrapper arco-input-number"><input id="p-inp" placeholder="价格" type="text"></span>
+                        <button type="button" onclick="window.__priceBatch=document.getElementById('p-inp').value">批量设置</button>
+                        <span class="arco-input-wrapper arco-input-number"><input id="w-inp" placeholder="重量" type="text"></span>
+                        <button type="button" onclick="window.__weightBatch=document.getElementById('w-inp').value">批量设置</button>
+                      </div>
+                    </body></html>
+                """)
+                await ak_publisher._batch_set_ak_param(page, "价格", "31.11")
+                await ak_publisher._batch_set_ak_param(page, "重量", "680")
+                self.assertEqual(await page.evaluate("() => window.__priceBatch"), "31.11")
+                self.assertEqual(await page.evaluate("() => window.__weightBatch"), "680")
+
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""
                     <!doctype html><html><body>
@@ -944,17 +964,20 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.cancel_cleanup_observed = False
         self.active_concurrent = 0
         self.peak_concurrent = 0
+        self.seen_weights = {}
 
         async def fake_worker(
             target_url,
             quote_usd=9.99,
             shipping_template="普货 包邮",
             category="Reading Glasses",
+            weight_g=None,
             headless_mabang=False,
             headless_ak=True,
             on_progress=None,
             worker_slot=0,
         ):
+            self.seen_weights[target_url] = weight_g
             self.active_concurrent += 1
             if self.active_concurrent > self.peak_concurrent:
                 self.peak_concurrent = self.active_concurrent
@@ -1204,6 +1227,9 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(r_del.status, 200)
         r_gone = await self.client.get(f"/api/tasks/{fail_tid}")
         self.assertEqual(r_gone.status, 404)
+        # Verify weight_g=680.0 was forwarded to pipeline_runner for AK batch weight update
+        self.assertEqual(self.seen_weights.get("https://item.taobao.com/item.htm?id=776655"), 680.0)
+
         # Missing screenshot & missing thumbnail return 404 cleanly; SSRF & Fake-IP VPN host rules
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)

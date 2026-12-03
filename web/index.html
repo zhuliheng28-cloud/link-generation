@@ -130,10 +130,16 @@
           </div>
 
           <div id="direct-quote-section" class="calc-box" hidden>
-            <div class="field">
-              <label for="direct-price">AK 售价 ($ USD)</label>
-              <input type="text" inputmode="decimal" id="direct-price" name="direct_price" placeholder="例如 28.25" pattern="^\d+(\.\d{1,2})?$" data-error="direct-price-error">
-              <div id="direct-price-error" class="error-msg">请输入大于 0 的美元报价。</div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="direct-price">AK 售价 ($ USD)</label>
+                <input type="text" inputmode="decimal" id="direct-price" name="direct_price" placeholder="例如 28.25" pattern="^\d+(\.\d{1,2})?$" data-error="direct-price-error">
+                <div id="direct-price-error" class="error-msg">请输入大于 0 的美元报价。</div>
+              </div>
+              <div class="field">
+                <label for="direct-weight-g">AK 重量 (g) <span class="label-note">可选</span></label>
+                <input type="text" inputmode="decimal" id="direct-weight-g" name="direct_weight_g" placeholder="留空按默认" pattern="^\d+(\.\d{1,2})?$">
+              </div>
             </div>
           </div>
 

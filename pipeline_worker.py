@@ -510,6 +510,7 @@ async def execute_mabang_pipeline(
     quote_usd: float = 9.99,
     shipping_template: str = "普货 包邮",
     category: str = "自动判断",
+    weight_g: Optional[float] = None,
     headless_mabang: bool = False,
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
@@ -534,6 +535,7 @@ async def execute_mabang_pipeline(
             quote_usd=quote_usd,
             shipping_template=shipping_template,
             category=category,
+            weight_g=weight_g,
             headless_mabang=headless_mabang,
             headless_ak=headless_ak,
             on_progress=on_progress,
@@ -551,6 +553,7 @@ async def _execute_mabang_pipeline_unlocked(
     quote_usd: float,
     shipping_template: str,
     category: str,
+    weight_g: Optional[float],
     headless_mabang: bool,
     headless_ak: bool,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]],
@@ -1085,13 +1088,15 @@ async def _execute_mabang_pipeline_unlocked(
         resolved_category = raw_cat
 
     price_str = f"{float(quote_usd):.2f}"
-    await _notify(on_progress, "AK_START", f"马帮开发完成 ({main_sku})，进入 AK 自动同步与报价 ${price_str} 上架 (分类: {resolved_category})...")
+    weight_note = f" / {float(weight_g):.0f}g" if weight_g is not None and float(weight_g) > 0 else ""
+    await _notify(on_progress, "AK_START", f"马帮开发完成 ({main_sku})，进入 AK 自动同步与报价 ${price_str}{weight_note} 上架 (分类: {resolved_category})...")
     ak_res = await execute_ak_pipeline(
         mabang_product_title=translated_title,
         custom_price=price_str,
         main_sku=main_sku,
         shipping_template=shipping_template,
         category=resolved_category,
+        custom_weight_g=weight_g,
         headless=headless_ak,
         on_progress=on_progress,
         task_id=task_id,

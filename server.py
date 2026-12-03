@@ -617,6 +617,8 @@ def create_app(
                         runner_kwargs["task_id"] = task_id
                     if "worker_slot" in sig.parameters or has_var_kw:
                         runner_kwargs["worker_slot"] = worker_slot
+                    if "weight_g" in sig.parameters or has_var_kw:
+                        runner_kwargs["weight_g"] = float(task["weight_g"]) if task.get("weight_g") is not None else None
                     if "on_metadata" in sig.parameters or has_var_kw:
                         runner_kwargs["on_metadata"] = on_metadata
                 except Exception:
