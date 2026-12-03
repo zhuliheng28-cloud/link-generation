@@ -1128,11 +1128,29 @@
       const tdQuote = el("td", "mono");
       tdQuote.dataset.label = "报价";
       const isPendingPrice = t.quote_source === "auto_1688_pending" && !(Number(t.quote_usd) > 0);
-      tdQuote.appendChild(el("div", "quote-cell-price", isPendingPrice ? "待取1688价" : `$${Number(t.quote_usd).toFixed(2)}`));
+      const vr = t.result?.variant_price_range;
+      const hasMultiPrice = !!(
+        vr &&
+        vr.min_usd != null &&
+        vr.max_usd != null &&
+        Number(vr.min_usd) !== Number(vr.max_usd)
+      );
+      const priceLabel = isPendingPrice
+        ? "待取1688价"
+        : hasMultiPrice
+          ? `$${Number(vr.min_usd).toFixed(2)}~$${Number(vr.max_usd).toFixed(2)}`
+          : `$${Number(t.quote_usd).toFixed(2)}`;
+      tdQuote.appendChild(el("div", "quote-cell-price", priceLabel));
       if (isPendingPrice) {
         const feeVal = Number(t.domestic_shipping_cny || 0);
         const wTxt = t.weight_g != null ? `${Number(t.weight_g).toFixed(0)}g` : "-";
         tdQuote.appendChild(el("span", "sub-meta", `快递+¥${feeVal} · ${wTxt}`));
+      } else if (hasMultiPrice && t.weight_g != null) {
+        const feeVal = Number(t.domestic_shipping_cny || 0);
+        const rangeTxt = vr.min_cost_cny != null && vr.max_cost_cny != null
+          ? (feeVal > 0 ? `¥${Number(vr.min_cost_cny)}~¥${Number(vr.max_cost_cny)}+¥${feeVal}` : `¥${Number(vr.min_cost_cny)}~¥${Number(vr.max_cost_cny)}`)
+          : `多规格分价`;
+        tdQuote.appendChild(el("span", "sub-meta", `${rangeTxt} · ${Number(t.weight_g).toFixed(0)}g`));
       } else if (t.source_cost_cny != null && t.weight_g != null) {
         const feeVal = Number(t.domestic_shipping_cny || 0);
         const costTxt = feeVal > 0 ? `¥${Number(t.source_cost_cny)}+¥${feeVal}` : `¥${Number(t.source_cost_cny)}`;
@@ -1272,8 +1290,20 @@
 
     const grid = el("dl", "detail-grid");
     const isPendingPrice = task.quote_source === "auto_1688_pending" && !(Number(task.quote_usd) > 0);
+    const vr = task.result?.variant_price_range;
+    const hasMultiPrice = !!(
+      vr &&
+      vr.min_usd != null &&
+      vr.max_usd != null &&
+      Number(vr.min_usd) !== Number(vr.max_usd)
+    );
     let costWeightText = "直接报价";
-    if (task.source_cost_cny != null && task.weight_g != null) {
+    if (hasMultiPrice && task.weight_g != null) {
+      const fee = Number(task.domestic_shipping_cny || 0);
+      costWeightText = fee > 0
+        ? `1688 ¥${vr.min_cost_cny}~¥${vr.max_cost_cny} + 快递 ¥${fee} / ${task.weight_g}g`
+        : `1688 ¥${vr.min_cost_cny}~¥${vr.max_cost_cny} / ${task.weight_g}g`;
+    } else if (task.source_cost_cny != null && task.weight_g != null) {
       const fee = Number(task.domestic_shipping_cny || 0);
       costWeightText = fee > 0
         ? `1688 ¥${task.source_cost_cny} + 快递 ¥${fee} = ¥${task.cost_cny} / ${task.weight_g}g`
@@ -1285,10 +1315,15 @@
     } else if (task.weight_g != null) {
       costWeightText = `直接报价 / ${task.weight_g}g`;
     }
+    const detailQuoteText = isPendingPrice
+      ? "待获取 1688 价格"
+      : hasMultiPrice
+        ? `$${Number(vr.min_usd).toFixed(2)} ~ $${Number(vr.max_usd).toFixed(2)} (${vr.distinct_count || ""}档分价)`
+        : `$${Number(task.quote_usd).toFixed(2)}`;
     const pairs = [
       ["提交设备", task.client_name || "-", false],
       ["状态", `${statusLabel(task.status)} · ${task.stage_message || ""}`, false],
-      ["报价 ($)", isPendingPrice ? "待获取 1688 价格" : `$${Number(task.quote_usd).toFixed(2)}`, false],
+      ["报价 ($)", detailQuoteText, false],
       ["成本 / 克重", costWeightText, false],
       ["选定渠道", task.channel ? `${task.channel} (${task.logistics_attr || ""})` : "-", false],
       ["运费模板 / 分类", `${task.shipping_template || "-"} · ${task.category || "自动判断"}`, false],
@@ -1339,6 +1374,41 @@
       shotWrap.appendChild(shotLabel);
       shotWrap.appendChild(img);
       body.appendChild(shotWrap);
+    }
+
+    const variantQuotes = Array.isArray(task.result?.variant_quotes) ? task.result.variant_quotes : [];
+    const distinctVariantPrices = new Set(variantQuotes.map((v) => Number(v.quote_usd || 0).toFixed(2)));
+    if (variantQuotes.length > 0 && distinctVariantPrices.size > 1) {
+      body.appendChild(el("p", "detail-label", `各规格分开报价（共 ${variantQuotes.length} 个规格 / ${distinctVariantPrices.size} 档价）`));
+      const vWrap = el("div", "mini-table-wrap");
+      vWrap.style.maxHeight = "240px";
+      vWrap.style.overflowY = "auto";
+      const vTbl = el("table", "mini-table");
+      const vThead = el("thead");
+      const vHtr = el("tr");
+      for (const h of ["规格 / SKU", "1688价(¥)", "含快递(¥)", "AK售价($)"]) {
+        const th = el("th", "", h);
+        th.scope = "col";
+        vHtr.appendChild(th);
+      }
+      vThead.appendChild(vHtr);
+      vTbl.appendChild(vThead);
+
+      const vTb = el("tbody");
+      for (const vq of variantQuotes) {
+        const r = el("tr");
+        const attrsText = Array.isArray(vq.attrs) && vq.attrs.length ? vq.attrs.join(" / ") : "";
+        const skuText = vq.sku ? String(vq.sku) : "";
+        const label = attrsText && skuText ? `${attrsText} (${skuText})` : (attrsText || skuText || "-");
+        r.appendChild(el("td", "", label));
+        r.appendChild(el("td", "mono", Number(vq.cost_cny || 0).toFixed(2)));
+        r.appendChild(el("td", "mono", Number(vq.total_cost_cny || 0).toFixed(2)));
+        r.appendChild(el("td", "mono", `$${Number(vq.quote_usd || 0).toFixed(2)}`));
+        vTb.appendChild(r);
+      }
+      vTbl.appendChild(vTb);
+      vWrap.appendChild(vTbl);
+      body.appendChild(vWrap);
     }
 
     if (task.cost_cny != null && task.weight_g != null) {

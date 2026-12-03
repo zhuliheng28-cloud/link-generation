@@ -801,6 +801,68 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertEqual(pipeline_worker.pick_safe_variant_cost_cny(57.0, []), 57.0)
                 self.assertIsNone(pipeline_worker.pick_safe_variant_cost_cny(None, ["", "0"]))
 
+                # Verify Mabang per-variant row parser & AK row matcher (exact SKU, shortened prefix, ordered & swapped attrs)
+                parsed_rows = pipeline_worker.parse_mabang_variant_rows([
+                    {"sku": "SB960455-Black-M", "attrs": ["Black", "M"], "cost_raw": "25.00"},
+                    {"sku": "SB960455-Black-2XL", "attrs": ["Black", "2XL"], "cost_raw": "¥62.5"},
+                    {"sku": "SB960455-Bad", "attrs": ["Red"], "cost_raw": "0"},
+                ])
+                self.assertEqual(len(parsed_rows), 2)
+                self.assertEqual(parsed_rows[0]["cost_cny"], 25.0)
+                self.assertEqual(parsed_rows[1]["cost_cny"], 62.5)
+
+                v_prices = [
+                    {"sku": "SB960455-Black-M", "attrs": ["Black", "M"], "quote_usd": 24.10},
+                    {"sku": "SB960455-Black-2XL", "attrs": ["Black", "2XL"], "quote_usd": 31.11},
+                    {"sku": "SB960455-DarkBlue-L", "attrs": ["Dark-Blue", "L"], "quote_usd": 27.80},
+                ]
+                self.assertEqual(ak_publisher.match_variant_price("SB960455-Black-M", ["Black", "M"], v_prices), "24.10")
+                self.assertEqual(ak_publisher.match_variant_price("DK6BB-Black-2XL", ["Black", "2XL"], v_prices), "31.11")
+                self.assertEqual(ak_publisher.match_variant_price("", ["L", "dark blue"], v_prices), "27.80")
+                self.assertIsNone(ak_publisher.match_variant_price("DK6BB-Red-3XL", ["Red", "3XL"], v_prices))
+
+                # Verify apply_ak_variant_prices writes distinct per-row prices & protects unmatched rows with fallback max
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <div class="arco-tabs-content-item-active">
+                        <div>
+                          <span class="arco-input-wrapper arco-input-number"><input id="batch-p" placeholder="价格" type="text"></span>
+                          <button type="button" onclick="
+                            const v = document.getElementById('batch-p').value;
+                            document.querySelectorAll('table.arco-table-element tbody tr td:nth-child(3) input').forEach(i => i.value = v);
+                          ">批量设置</button>
+                        </div>
+                        <table class="arco-table-element">
+                          <thead><tr><th>Color</th><th>Size</th><th>价格($)</th><th>重量(g)</th><th>自定义SKU</th></tr></thead>
+                          <tbody>
+                            <tr><td>Black</td><td>M</td><td><input type="text" value="10.00"></td><td><input type="text" value="500"></td><td><input type="text" value="DK6BB-Black-M"></td></tr>
+                            <tr><td>Black</td><td>L</td><td><input type="text" value="10.00"></td><td><input type="text" value="500"></td><td><input type="text" value="DK6BB-Black-L"></td></tr>
+                            <tr><td>Black</td><td>2XL</td><td><input type="text" value="10.00"></td><td><input type="text" value="500"></td><td><input type="text" value="DK6BB-Black-2XL"></td></tr>
+                            <tr><td>Red</td><td>3XL</td><td><input type="text" value="10.00"></td><td><input type="text" value="500"></td><td><input type="text" value="DK6BB-Red-3XL"></td></tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </body></html>
+                """)
+                vp_partial = [
+                    {"sku": "SB1-Black-M", "attrs": ["Black", "M"], "quote_usd": 24.10},
+                    {"sku": "SB1-Black-L", "attrs": ["Black", "L"], "quote_usd": 24.10},
+                    {"sku": "SB1-Black-2XL", "attrs": ["Black", "2XL"], "quote_usd": 31.11},
+                ]
+                res_partial = await ak_publisher.apply_ak_variant_prices(page, vp_partial, fallback_price_str="31.11")
+                self.assertEqual(res_partial["mode"], "per_variant")
+                self.assertEqual(res_partial["matched_rows"], 3)
+                self.assertEqual(res_partial["seed_price"], "31.11")
+                self.assertEqual(res_partial["readback_values"], ["24.10", "24.10", "31.11", "31.11"])
+
+                # 100% matched -> seeds with most common price (24.10) so only differing row(s) are edited
+                vp_full = vp_partial + [{"sku": "SB1-Red-3XL", "attrs": ["Red", "3XL"], "quote_usd": 24.10}]
+                res_full = await ak_publisher.apply_ak_variant_prices(page, vp_full, fallback_price_str="31.11")
+                self.assertEqual(res_full["matched_rows"], 4)
+                self.assertEqual(res_full["seed_price"], "24.10")
+                self.assertEqual(res_full["updated_rows"], 1)
+                self.assertEqual(res_full["readback_values"], ["24.10", "24.10", "31.11", "24.10"])
+
                 # Verify Mabang /index.htm login detection + auto-click on #login-but with saved credentials
                 await page.set_content("""
                     <!doctype html><html><body>
@@ -1017,6 +1079,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             headless_ak=True,
             on_progress=None,
             on_source_cost=None,
+            on_variant_costs=None,
             worker_slot=0,
         ):
             self.seen_weights[target_url] = weight_g
@@ -1040,7 +1103,26 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
                     self.fail_always_calls += 1
                     raise RuntimeError("模拟持续网络超时")
                 resolved_price = float(quote_usd or 0.0)
-                if auto_fetch_cost and on_source_cost is not None:
+                v_quotes = []
+                v_range = None
+                if "multi-variant" in target_url and auto_fetch_cost and on_variant_costs is not None:
+                    vres = await on_variant_costs([
+                        {"sku": "MV888-Black-M", "attrs": ["Black", "M"], "cost_cny": 25.0},
+                        {"sku": "MV888-Black-L", "attrs": ["Black", "L"], "cost_cny": 45.0},
+                        {"sku": "MV888-Black-2XL", "attrs": ["Black", "2XL"], "cost_cny": 62.0},
+                    ])
+                    if vres:
+                        v_quotes = vres["variant_quotes"]
+                        resolved_price = float(vres["fallback_usd"])
+                        v_range = {
+                            "min_cost_cny": vres["min_cost"],
+                            "max_cost_cny": vres["max_cost"],
+                            "min_usd": vres["min_usd"],
+                            "max_usd": vres["max_usd"],
+                            "distinct_count": vres["distinct_usd_count"],
+                            "variant_count": len(v_quotes),
+                        }
+                elif auto_fetch_cost and on_source_cost is not None:
                     got = await on_source_cost(60.0)
                     if got:
                         resolved_price = float(got)
@@ -1050,7 +1132,9 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
                 return {
                     "main_sku": "LHJ888666",
                     "translated_title": "Test Product Title",
-                    "source_cost_cny": 60.0 if auto_fetch_cost else None,
+                    "source_cost_cny": 62.0 if "multi-variant" in target_url else (60.0 if auto_fetch_cost else None),
+                    "variant_quotes": v_quotes,
+                    "variant_price_range": v_range,
                     "ak_result": {
                         "status": "SUCCESS",
                         "product_id": "998877",
@@ -1320,6 +1404,34 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(prep_def["domestic_shipping_cny"], 3.0)
         self.assertEqual(prep_def["quote_source"], "auto_1688_pending")
 
+        # Verify per-variant independent pricing (¥25 / ¥45 / ¥62 + ¥3 express -> 3 distinct USD prices up to $31.11)
+        r_mv = await self.client.post(
+            "/api/tasks",
+            json={
+                "url": "https://detail.1688.com/offer/multi-variant-99.html",
+                "auto_source_cost": True,
+                "domestic_shipping_cny": 3,
+                "weight_value": 680,
+                "weight_unit": "g",
+            },
+        )
+        self.assertEqual(r_mv.status, 200)
+        mv_tid = (await r_mv.json())["task"]["task_id"]
+        for _ in range(40):
+            mv_cur = await (await self.client.get(f"/api/tasks/{mv_tid}")).json()
+            if mv_cur["status"] == "SUCCESS":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(mv_cur["status"], "SUCCESS")
+        mv_res = mv_cur["result"]
+        self.assertEqual(len(mv_res["variant_quotes"]), 3)
+        self.assertEqual(mv_res["variant_price_range"]["min_cost_cny"], 25.0)
+        self.assertEqual(mv_res["variant_price_range"]["max_cost_cny"], 62.0)
+        self.assertEqual(mv_res["variant_price_range"]["max_usd"], 31.11)
+        self.assertLess(mv_res["variant_price_range"]["min_usd"], 31.11)
+        self.assertEqual(mv_res["variant_price_range"]["distinct_count"], 3)
+        self.assertEqual(len({v["quote_usd"] for v in mv_res["variant_quotes"]}), 3)
+
         # Missing screenshot & missing thumbnail return 404 cleanly; SSRF & Fake-IP VPN host rules
         r_shot = await self.client.get(f"/api/tasks/{task_id}/error-screenshot")
         self.assertEqual(r_shot.status, 404)
@@ -1420,7 +1532,25 @@ class PlaywrightWebUITests(unittest.TestCase):
                             "product_title": "1688 极简银饰戒指",
                         })
                     resolved_q = float(kwargs.get("quote_usd") or 0.0)
-                    if kwargs.get("auto_fetch_cost") and kwargs.get("on_source_cost"):
+                    ui_v_quotes = []
+                    ui_v_range = None
+                    if "multi-variant-ui" in target_u and kwargs.get("auto_fetch_cost") and kwargs.get("on_variant_costs"):
+                        vres = await kwargs["on_variant_costs"]([
+                            {"sku": "UI1-Black-M", "attrs": ["Black", "M"], "cost_cny": 30.0},
+                            {"sku": "UI1-Black-2XL", "attrs": ["Black", "2XL"], "cost_cny": 62.0},
+                        ])
+                        if vres:
+                            ui_v_quotes = vres["variant_quotes"]
+                            resolved_q = float(vres["fallback_usd"])
+                            ui_v_range = {
+                                "min_cost_cny": vres["min_cost"],
+                                "max_cost_cny": vres["max_cost"],
+                                "min_usd": vres["min_usd"],
+                                "max_usd": vres["max_usd"],
+                                "distinct_count": vres["distinct_usd_count"],
+                                "variant_count": len(ui_v_quotes),
+                            }
+                    elif kwargs.get("auto_fetch_cost") and kwargs.get("on_source_cost"):
                         got_q = await kwargs["on_source_cost"](62.0)
                         if got_q:
                             resolved_q = float(got_q)
@@ -1431,6 +1561,8 @@ class PlaywrightWebUITests(unittest.TestCase):
                         "main_sku": "LHJ999111",
                         "translated_title": "UI Verified Product",
                         "source_cost_cny": 62.0 if kwargs.get("auto_fetch_cost") else None,
+                        "variant_quotes": ui_v_quotes,
+                        "variant_price_range": ui_v_range,
                         "ak_result": {
                             "status": "SUCCESS",
                             "product_id": "889900",
@@ -1674,6 +1806,22 @@ class PlaywrightWebUITests(unittest.TestCase):
                     # Click thumbnail to open enlarged hero preview in detail dialog
                     await page.locator("#tasks-tbody .task-thumb-btn").first.click()
                     await page.locator("#detail-dialog[open] img.detail-hero-img").wait_for(state="visible", timeout=3000)
+                    await page.locator('#detail-dialog button:has-text("关闭")').click()
+
+                    # Verify multi-variant per-SKU price range display in task table & breakdown table in detail dialog
+                    await page.locator("#source-urls").fill("https://detail.1688.com/offer/multi-variant-ui.html")
+                    await page.locator("#btn-submit-manual").click()
+                    await asyncio.sleep(0.6)
+                    mv_row_text = await page.locator("#tasks-tbody tr").first.inner_text()
+                    self.assertIn("~$31.11", mv_row_text)
+                    self.assertIn("¥30~¥62+¥3", mv_row_text)
+                    await page.locator('#tasks-tbody tr:first-child button:has-text("明细")').click()
+                    await page.locator("#detail-dialog[open]").wait_for(state="visible", timeout=3000)
+                    dlg_text = await page.locator("#detail-dialog").inner_text()
+                    self.assertIn("各规格分开报价", dlg_text)
+                    self.assertIn("Black / M (UI1-Black-M)", dlg_text)
+                    self.assertIn("Black / 2XL (UI1-Black-2XL)", dlg_text)
+                    self.assertIn("$31.11", dlg_text)
                     await page.locator('#detail-dialog button:has-text("关闭")').click()
 
                     await page.locator("#source-urls").fill("https://detail.1688.com/offer/slow-ui-cancel.html")

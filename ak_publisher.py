@@ -1,11 +1,12 @@
 import asyncio
+from collections import Counter
 import json
 import math
 import os
 import re
 import shutil
 import threading
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from playwright.async_api import async_playwright
 
 from config import load_local_env
@@ -820,6 +821,236 @@ async def _batch_set_ak_param(page, placeholder: str, value_str: str, timeout_ms
     return True
 
 
+def _norm_variant_tok(val: Any) -> str:
+    return re.sub(r"\s+", " ", str(val or "").strip().lower())
+
+
+def _compact_variant_tok(val: Any) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(val or "").strip().lower())
+
+
+def _sku_variant_suffix(sku: str) -> str:
+    """Extract the variant portion after the leading product code prefix (e.g. 'DK6BB-Black-2XL' -> 'black-2xl')."""
+    clean = str(sku or "").strip().lower()
+    if "-" not in clean:
+        return ""
+    return clean.split("-", 1)[1].strip()
+
+
+def match_variant_price(
+    row_sku: str,
+    row_attrs: List[str],
+    variant_prices: List[Dict[str, Any]],
+) -> Optional[str]:
+    """
+    Match an AK '产品参数' table row (by 自定义SKU or variant attribute columns) to its
+    independently calculated USD price string ('XX.XX').
+    """
+    if not variant_prices:
+        return None
+    r_sku = str(row_sku or "").strip().lower()
+    r_suffix = _sku_variant_suffix(r_sku)
+    r_attrs_ord = tuple(_norm_variant_tok(a) for a in (row_attrs or []) if _norm_variant_tok(a))
+    r_attrs_compact = tuple(sorted(_compact_variant_tok(a) for a in (row_attrs or []) if _compact_variant_tok(a)))
+
+    # 1. Exact SKU match
+    if r_sku:
+        for vp in variant_prices:
+            if str(vp.get("sku") or "").strip().lower() == r_sku:
+                return f"{float(vp['quote_usd']):.2f}"
+
+    # 2. Exact SKU variant suffix match (AK may shorten the leading product code while keeping '-Color-Size')
+    if r_suffix:
+        suffix_hits = [
+            vp for vp in variant_prices
+            if _sku_variant_suffix(str(vp.get("sku") or "")) == r_suffix
+        ]
+        if len(suffix_hits) == 1:
+            return f"{float(suffix_hits[0]['quote_usd']):.2f}"
+        if suffix_hits and len({f"{float(x['quote_usd']):.2f}" for x in suffix_hits}) == 1:
+            return f"{float(suffix_hits[0]['quote_usd']):.2f}"
+
+    # 3. Exact ordered attribute tuple match
+    if r_attrs_ord:
+        for vp in variant_prices:
+            v_ord = tuple(_norm_variant_tok(a) for a in (vp.get("attrs") or []) if _norm_variant_tok(a))
+            if v_ord and v_ord == r_attrs_ord:
+                return f"{float(vp['quote_usd']):.2f}"
+
+    # 4. Unordered compact attribute multiset match (resilient to swapped Color/Size column order or spaces/punctuation)
+    if r_attrs_compact:
+        for vp in variant_prices:
+            v_cmp = tuple(sorted(_compact_variant_tok(a) for a in (vp.get("attrs") or []) if _compact_variant_tok(a)))
+            if v_cmp and v_cmp == r_attrs_compact:
+                return f"{float(vp['quote_usd']):.2f}"
+
+    return None
+
+
+async def apply_ak_variant_prices(
+    page,
+    variant_prices: Optional[List[Dict[str, Any]]],
+    fallback_price_str: str,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+) -> Dict[str, Any]:
+    """
+    Set prices inside AK '产品参数'.
+    - When all variants share one price (or no variant list is given), uses fast 1-click '批量设置'.
+    - When variants have different prices, seeds with mode/fallback price and fills each differing row's
+      '价格($)' input individually, then reads back the DOM values to verify.
+    """
+    clean_variants = [
+        vp for vp in (variant_prices or [])
+        if isinstance(vp, dict) and vp.get("quote_usd") is not None and float(vp["quote_usd"]) > 0
+    ]
+    distinct_target = sorted({f"{float(vp['quote_usd']):.2f}" for vp in clean_variants})
+
+    batch_price_inp = page.locator('input[placeholder="价格"]').first
+    has_batch_input = await batch_price_inp.count() > 0
+
+    # Fast path: single uniform price (or single-SKU product)
+    if len(distinct_target) <= 1:
+        uniform_price = distinct_target[0] if distinct_target else fallback_price_str
+        if has_batch_input:
+            await _batch_set_ak_param(page, "价格", uniform_price)
+            return {
+                "mode": "uniform_batch",
+                "total_rows": len(clean_variants),
+                "matched_rows": len(clean_variants),
+                "updated_rows": len(clean_variants),
+                "distinct_prices": [uniform_price],
+            }
+        # SingleSkuTable fallback (no batch input)
+        single_price = page.locator('.arco-tabs-content-item-active table.arco-table-element tbody tr:first-child td:nth-child(2) input, table.arco-table-element tbody tr:first-child td:nth-child(2) input').first
+        if await single_price.count() > 0:
+            await single_price.click()
+            await single_price.fill("")
+            await single_price.fill(uniform_price)
+            await single_price.press("Tab")
+            await asyncio.sleep(0.5)
+        return {
+            "mode": "single_sku",
+            "total_rows": 1,
+            "matched_rows": 1,
+            "updated_rows": 1,
+            "distinct_prices": [uniform_price],
+        }
+
+    # Multi-price per-variant path: inspect live AK table rows
+    table_meta = await page.evaluate(
+        """() => {
+            const pane = document.querySelector('.arco-tabs-content-item-active') || document.body;
+            const tbl = pane.querySelector('table.arco-table-element') || document.querySelector('table.arco-table-element');
+            if (!tbl) return null;
+            const ths = Array.from(tbl.querySelectorAll('thead th')).map(th => (th.innerText || '').trim());
+            const priceIdx = ths.findIndex(h => h.includes('价格'));
+            const skuIdx = ths.findIndex(h => h.toUpperCase().includes('SKU'));
+            if (priceIdx < 0) return null;
+            const attrIndices = [];
+            for (let i = 0; i < priceIdx; i++) attrIndices.push(i);
+            const rows = Array.from(tbl.querySelectorAll('tbody tr')).map((tr, rIdx) => {
+                const tds = Array.from(tr.querySelectorAll('td'));
+                const attrs = attrIndices.map(ci => tds[ci] ? (tds[ci].innerText || '').trim() : '');
+                let sku = '';
+                if (skuIdx >= 0 && tds[skuIdx]) {
+                    const sinp = tds[skuIdx].querySelector('input');
+                    sku = sinp ? (sinp.value || '').trim() : (tds[skuIdx].innerText || '').trim();
+                }
+                return {rIdx, attrs, sku};
+            });
+            return {priceIdx, skuIdx, totalRows: rows.length, rows};
+        }"""
+    )
+
+    if not table_meta or not table_meta.get("rows"):
+        if has_batch_input:
+            await _batch_set_ak_param(page, "价格", fallback_price_str)
+        return {
+            "mode": "fallback_batch",
+            "total_rows": 0,
+            "matched_rows": 0,
+            "updated_rows": 0,
+            "distinct_prices": [fallback_price_str],
+        }
+
+    price_col_idx = int(table_meta["priceIdx"])
+    rows_info = table_meta["rows"]
+    total_rows = len(rows_info)
+    row_targets: Dict[int, str] = {}
+    for r in rows_info:
+        p_str = match_variant_price(r.get("sku") or "", r.get("attrs") or [], clean_variants)
+        if p_str:
+            row_targets[int(r["rIdx"])] = p_str
+
+    # Choose safest & fastest seed price:
+    # - If 100% of AK rows matched, seed with the most frequent variant price to minimize row edits.
+    # - If any AK row did not match, seed with fallback (highest price) so unmatched rows never underprice.
+    if row_targets and len(row_targets) == total_rows:
+        seed_price = Counter(row_targets.values()).most_common(1)[0][0]
+    else:
+        seed_price = fallback_price_str
+
+    if has_batch_input:
+        await _batch_set_ak_param(page, "价格", seed_price)
+
+    table_loc = page.locator(".arco-tabs-content-item-active table.arco-table-element").first
+    if await table_loc.count() == 0:
+        table_loc = page.locator("table.arco-table-element").first
+
+    updated_rows = 0
+    for r_idx, target_p in sorted(row_targets.items()):
+        if has_batch_input and target_p == seed_price:
+            continue
+        row_price_inp = (
+            table_loc.locator("tbody tr")
+            .nth(r_idx)
+            .locator("td")
+            .nth(price_col_idx)
+            .locator("input")
+            .first
+        )
+        if await row_price_inp.count() == 0:
+            continue
+        await row_price_inp.scroll_into_view_if_needed()
+        await row_price_inp.click()
+        await row_price_inp.fill("")
+        await row_price_inp.fill(target_p)
+        await row_price_inp.press("Tab")
+        updated_rows += 1
+
+    await asyncio.sleep(0.8)
+    # Read back all row prices from DOM to verify distinct per-variant values took effect
+    readback_vals = await page.evaluate(
+        """(pIdx) => {
+            const pane = document.querySelector('.arco-tabs-content-item-active') || document.body;
+            const tbl = pane.querySelector('table.arco-table-element') || document.querySelector('table.arco-table-element');
+            if (!tbl) return [];
+            return Array.from(tbl.querySelectorAll('tbody tr')).map(tr => {
+                const td = tr.querySelectorAll('td')[pIdx];
+                if (!td) return '';
+                const inp = td.querySelector('input');
+                return inp ? (inp.value || '').trim() : (td.innerText || '').trim();
+            });
+        }""",
+        price_col_idx,
+    )
+    verified_distinct = sorted({v for v in (readback_vals or []) if v})
+    await _notify(
+        on_progress,
+        "AK_PRICE",
+        f"已完成多规格分价：共 {total_rows} 个规格，匹配 {len(row_targets)} 个，逐行写入 {updated_rows} 个差异价 ({', '.join('$' + x for x in verified_distinct[:5])})",
+    )
+    return {
+        "mode": "per_variant",
+        "total_rows": total_rows,
+        "matched_rows": len(row_targets),
+        "updated_rows": updated_rows,
+        "seed_price": seed_price,
+        "distinct_prices": verified_distinct or distinct_target,
+        "readback_values": readback_vals[:20],
+    }
+
+
 async def execute_ak_pipeline(
     mabang_product_title: str,
     custom_price: str = "9.99",
@@ -827,6 +1058,7 @@ async def execute_ak_pipeline(
     shipping_template: str = "普货 包邮",
     category: str = "自动判断",
     custom_weight_g: Optional[float] = None,
+    variant_prices: Optional[List[Dict[str, Any]]] = None,
     headless: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     task_id: str = "",
@@ -991,16 +1223,23 @@ async def execute_ak_pipeline(
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
-            # 3.3 切换至【产品参数】批量设置报价($)与重量(g)并提交
+            # 3.3 切换至【产品参数】设置报价($)（支持多规格分价）与重量(g)并提交
             weight_str = format_ak_weight_g(custom_weight_g)
-            param_desc = f"售价 ${price_str}、重量 {weight_str}g" if weight_str else f"售价 ${price_str}"
+            has_multi_price = len({f"{float(v['quote_usd']):.2f}" for v in (variant_prices or []) if v.get("quote_usd")}) > 1
+            price_label = "多规格分价" if has_multi_price else f"售价 ${price_str}"
+            param_desc = f"{price_label}、重量 {weight_str}g" if weight_str else price_label
             await _notify(on_progress, "AK_PRICE", f"设置 AK {param_desc} 并提交...")
             param_tab = page.locator('.arco-tabs-tab:has-text("产品参数")').first
             await param_tab.click()
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
-            await _batch_set_ak_param(page, "价格", price_str)
+            pricing_summary = await apply_ak_variant_prices(
+                page,
+                variant_prices=variant_prices,
+                fallback_price_str=price_str,
+                on_progress=on_progress,
+            )
             if weight_str:
                 weight_inp = page.locator('input[placeholder="重量"]').first
                 if await weight_inp.count() > 0:
@@ -1128,6 +1367,7 @@ async def execute_ak_pipeline(
                 "product_id": product_id or "",
                 "price_usd": price_str,
                 "weight_g": float(custom_weight_g) if weight_str else None,
+                "variant_pricing": pricing_summary,
                 "frontend_url": final_url,
                 "direct_product_url": canonical_url,
                 "product_image": ak_product_image,

@@ -525,6 +525,35 @@ def pick_safe_variant_cost_cny(
     return None
 
 
+def parse_mabang_variant_rows(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Normalize raw rows scraped from Mabang '多属性信息' table into clean
+    [{'sku': str, 'attrs': List[str], 'cost_cny': float}, ...] entries.
+    """
+    parsed: List[Dict[str, Any]] = []
+    for row in raw_rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw_cost = row.get("cost_cny") if row.get("cost_cny") is not None else row.get("cost_raw")
+        m = re.search(r"(\d+(?:\.\d+)?)", str(raw_cost or "").replace(",", ""))
+        if not m:
+            continue
+        try:
+            cost_val = round(float(m.group(1)), 2)
+        except ValueError:
+            continue
+        if not math.isfinite(cost_val) or cost_val <= 0:
+            continue
+        sku = str(row.get("sku") or "").strip()
+        attrs = [
+            re.sub(r"\s+", " ", str(a or "").strip())
+            for a in (row.get("attrs") or [])
+            if str(a or "").strip()
+        ]
+        parsed.append({"sku": sku, "attrs": attrs, "cost_cny": cost_val})
+    return parsed
+
+
 def extract_item_cover_and_title(item: Optional[Dict[str, Any]]) -> Tuple[str, str]:
     """Extract the first product image URL (e.g. 1688 picurl) and Chinese title from a Mabang item dict."""
     if not isinstance(item, dict):
@@ -567,6 +596,7 @@ async def execute_mabang_pipeline(
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     on_metadata: Optional[Callable[[Dict[str, str]], Awaitable[None]]] = None,
     on_source_cost: Optional[Callable[[float], Awaitable[Optional[float]]]] = None,
+    on_variant_costs: Optional[Callable[[List[Dict[str, Any]]], Awaitable[Optional[Dict[str, Any]]]]] = None,
     task_id: str = "",
     worker_slot: int = 0,
 ) -> Dict[str, Any]:
@@ -594,6 +624,7 @@ async def execute_mabang_pipeline(
             on_progress=on_progress,
             on_metadata=on_metadata,
             on_source_cost=on_source_cost,
+            on_variant_costs=on_variant_costs,
             task_id=task_id,
             worker_slot=worker_slot,
             collect_url=collect_url,
@@ -614,6 +645,7 @@ async def _execute_mabang_pipeline_unlocked(
     on_progress: Optional[Callable[[str, str], Awaitable[None]]],
     on_metadata: Optional[Callable[[Dict[str, str]], Awaitable[None]]],
     on_source_cost: Optional[Callable[[float], Awaitable[Optional[float]]]],
+    on_variant_costs: Optional[Callable[[List[Dict[str, Any]]], Awaitable[Optional[Dict[str, Any]]]]],
     task_id: str,
     worker_slot: int,
     collect_url: str,
@@ -629,6 +661,8 @@ async def _execute_mabang_pipeline_unlocked(
     product_title = ""
     extracted_source_cost: Optional[float] = None
     effective_quote_usd: float = float(quote_usd or 0.0)
+    resolved_variant_prices: List[Dict[str, Any]] = []
+    variant_price_range: Optional[Dict[str, Any]] = None
     messages = []
     dev_msgs = []
 
@@ -1095,6 +1129,77 @@ async def _execute_mabang_pipeline_unlocked(
             await click_and_confirm("英文标题")
             await asyncio.sleep(2.5)
 
+            # 按变体提取翻译后的属性、生成的 SKU 编号与各自 1688 成本价，支持不同规格分开算价
+            if auto_fetch_cost:
+                try:
+                    raw_variant_rows = await detail_frame.evaluate(
+                        """() => {
+                            const out = [];
+                            for (const tbl of document.querySelectorAll('.el-table')) {
+                                const ths = Array.from(tbl.querySelectorAll('.el-table__header th')).map(th => (th.innerText || '').trim());
+                                const cIdx = ths.findIndex(h => h.includes('成本价'));
+                                if (cIdx === -1) continue;
+                                const picIdx = ths.findIndex(h => h.includes('属性图'));
+                                const skuIdx = ths.findIndex(h => h.toLowerCase().includes('sku编号') || h.toUpperCase().includes('SKU'));
+                                const attrIndices = [];
+                                if (picIdx !== -1 && skuIdx !== -1 && skuIdx > picIdx) {
+                                    for (let i = picIdx + 1; i < skuIdx; i++) attrIndices.push(i);
+                                }
+                                for (const row of tbl.querySelectorAll('.el-table__body-wrapper .el-table__row')) {
+                                    const tds = Array.from(row.querySelectorAll('td'));
+                                    const cTd = tds[cIdx];
+                                    if (!cTd) continue;
+                                    const cInp = cTd.querySelector('input');
+                                    const cost_raw = (cInp ? cInp.value : (cTd.innerText || '')).trim();
+                                    let sku = '';
+                                    if (skuIdx >= 0 && tds[skuIdx]) {
+                                        const sInp = tds[skuIdx].querySelector('input');
+                                        sku = (sInp ? sInp.value : (tds[skuIdx].innerText || '')).trim();
+                                    }
+                                    const attrs = attrIndices.map(ci => {
+                                        const td = tds[ci];
+                                        if (!td) return '';
+                                        const aInp = td.querySelector('input');
+                                        return (aInp ? aInp.value : (td.innerText || '')).trim();
+                                    }).filter(Boolean);
+                                    out.push({sku, attrs, cost_raw});
+                                }
+                                if (out.length > 0) break;
+                            }
+                            return out;
+                        }"""
+                    )
+                    parsed_variants = parse_mabang_variant_rows(raw_variant_rows)
+                    if parsed_variants:
+                        extracted_source_cost = max(v["cost_cny"] for v in parsed_variants)
+                        if on_variant_costs is not None:
+                            vres = await on_variant_costs(parsed_variants)
+                            if isinstance(vres, dict):
+                                vquotes = vres.get("variant_quotes") or []
+                                if vquotes:
+                                    resolved_variant_prices = vquotes
+                                if vres.get("min_usd") is not None and vres.get("max_usd") is not None:
+                                    variant_price_range = {
+                                        "min_cost_cny": vres.get("min_cost"),
+                                        "max_cost_cny": vres.get("max_cost"),
+                                        "min_usd": vres.get("min_usd"),
+                                        "max_usd": vres.get("max_usd"),
+                                        "distinct_count": vres.get(
+                                            "distinct_usd_count",
+                                            len({f"{float(x['quote_usd']):.2f}" for x in vquotes if x.get("quote_usd")}),
+                                        ),
+                                        "variant_count": len(vquotes),
+                                    }
+                                fb_usd = vres.get("fallback_usd") or vres.get("max_usd")
+                                if fb_usd is not None and float(fb_usd) > 0:
+                                    effective_quote_usd = float(fb_usd)
+                        elif on_source_cost is not None:
+                            resolved_q = await on_source_cost(extracted_source_cost)
+                            if resolved_q is not None and resolved_q > 0:
+                                effective_quote_usd = float(resolved_q)
+                except Exception:
+                    pass
+
             # ---------------------------------------------------------
             # 步骤 8: 保存产品与确认弹窗
             # ---------------------------------------------------------
@@ -1189,7 +1294,16 @@ async def _execute_mabang_pipeline_unlocked(
 
     price_str = f"{float(effective_quote_usd):.2f}"
     weight_note = f" / {float(weight_g):.0f}g" if weight_g is not None and float(weight_g) > 0 else ""
-    await _notify(on_progress, "AK_START", f"马帮开发完成 ({main_sku})，进入 AK 自动同步与报价 ${price_str}{weight_note} 上架 (分类: {resolved_category})...")
+    if (
+        variant_price_range
+        and variant_price_range.get("min_usd") is not None
+        and variant_price_range.get("max_usd") is not None
+        and float(variant_price_range["min_usd"]) != float(variant_price_range["max_usd"])
+    ):
+        price_note = f"多规格分价 ${float(variant_price_range['min_usd']):.2f}~${float(variant_price_range['max_usd']):.2f}"
+    else:
+        price_note = f"报价 ${price_str}"
+    await _notify(on_progress, "AK_START", f"马帮开发完成 ({main_sku})，进入 AK 自动同步与{price_note}{weight_note} 上架 (分类: {resolved_category})...")
     ak_res = await execute_ak_pipeline(
         mabang_product_title=translated_title,
         custom_price=price_str,
@@ -1197,6 +1311,7 @@ async def _execute_mabang_pipeline_unlocked(
         shipping_template=shipping_template,
         category=resolved_category,
         custom_weight_g=weight_g,
+        variant_prices=resolved_variant_prices or None,
         headless=headless_ak,
         on_progress=on_progress,
         task_id=task_id,
@@ -1212,6 +1327,8 @@ async def _execute_mabang_pipeline_unlocked(
         "product_title": product_title,
         "source_cost_cny": extracted_source_cost,
         "resolved_quote_usd": round(float(effective_quote_usd), 2),
+        "variant_quotes": resolved_variant_prices,
+        "variant_price_range": variant_price_range,
         "resolved_category": resolved_category,
         "raw_info": target_row_text[:120].strip(),
         "mabang_messages": messages + dev_msgs,

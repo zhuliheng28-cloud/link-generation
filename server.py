@@ -681,6 +681,125 @@ def create_app(
                     print(f"[Mac-Terminal] [PRICE] [工位#{worker_slot + 1}] 任务 [{task_id}] 1688原价 ¥{src_cost:g}{fee_txt} = ¥{total_cost:g} → 售价 ${rec['quote_usd']:.2f} ({rec['channel']})")
                     return float(rec["quote_usd"])
 
+                latest_variant_data: Dict[str, Any] = {}
+
+                async def on_variant_costs(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+                    if task_id in cancelled_ids or not entries:
+                        return None
+                    cur_t = task_store.get_task(task_id) or task
+                    if cur_t.get("weight_g") is None:
+                        return None
+                    express_fee = round(float(cur_t.get("domestic_shipping_cny") or 0.0), 2)
+                    weight_val = float(cur_t["weight_g"])
+                    ex_rate = float(cur_t.get("exchange_rate") or 6.8)
+                    m_pct = float(cur_t.get("margin_pct") if cur_t.get("margin_pct") is not None else 20.0)
+                    ctry = str(cur_t.get("country") or "巴西")
+                    pref = str(cur_t.get("preference") or "Aliexpress 普货")
+
+                    calc_cache: Dict[float, Dict[str, Any]] = {}
+                    variant_quotes: List[Dict[str, Any]] = []
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        try:
+                            src_c = round(float(ent.get("cost_cny") or 0.0), 2)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(src_c) or src_c <= 0:
+                            continue
+                        if src_c not in calc_cache:
+                            total_c = round(src_c + express_fee, 2)
+                            calc_cache[src_c] = calculate_quote(
+                                cost_cny=total_c,
+                                weight_value=weight_val,
+                                weight_unit="g",
+                                exchange_rate=ex_rate,
+                                margin_pct=m_pct,
+                                country=ctry,
+                                preference=pref,
+                            )
+                        rec = calc_cache[src_c]["recommended"]
+                        variant_quotes.append(
+                            {
+                                "sku": str(ent.get("sku") or "").strip(),
+                                "attrs": [str(a).strip() for a in (ent.get("attrs") or []) if str(a).strip()],
+                                "cost_cny": src_c,
+                                "total_cost_cny": round(src_c + express_fee, 2),
+                                "quote_usd": round(float(rec["quote_usd"]), 2),
+                                "freight_cny": round(float(rec["freight_cny"]), 2),
+                                "profit_cny": round(float(rec["profit_cny"]), 2),
+                                "channel": str(rec["channel"]),
+                                "logistics_attr": str(rec["logistics_attr"]),
+                            }
+                        )
+                    if not variant_quotes:
+                        return None
+
+                    min_cost = min(v["cost_cny"] for v in variant_quotes)
+                    max_cost = max(v["cost_cny"] for v in variant_quotes)
+                    min_usd = min(v["quote_usd"] for v in variant_quotes)
+                    max_usd = max(v["quote_usd"] for v in variant_quotes)
+                    distinct_usd_count = len({f"{v['quote_usd']:.2f}" for v in variant_quotes})
+                    min_rec = calc_cache[min_cost]["recommended"]
+                    fee_txt = f" + 快递 ¥{express_fee:g}" if express_fee > 0 else ""
+
+                    variant_price_range = {
+                        "min_cost_cny": min_cost,
+                        "max_cost_cny": max_cost,
+                        "min_usd": min_usd,
+                        "max_usd": max_usd,
+                        "distinct_count": distinct_usd_count,
+                        "variant_count": len(variant_quotes),
+                    }
+                    latest_variant_data["variant_quotes"] = variant_quotes
+                    latest_variant_data["variant_price_range"] = variant_price_range
+
+                    merged_preview = dict(cur_t.get("result") or {}) if isinstance(cur_t.get("result"), dict) else {}
+                    merged_preview["variant_quotes"] = variant_quotes
+                    merged_preview["variant_price_range"] = variant_price_range
+
+                    if distinct_usd_count > 1:
+                        stage_msg = (
+                            f"[工位#{worker_slot + 1}][PRICE] 1688 多规格分价 "
+                            f"(¥{min_cost:g}~¥{max_cost:g}{fee_txt}，{len(variant_quotes)} 规格/{distinct_usd_count} 档) "
+                            f"→ ${min_usd:.2f}~${max_usd:.2f}"
+                        )
+                    else:
+                        stage_msg = (
+                            f"[工位#{worker_slot + 1}][PRICE] 1688 进货价 ¥{min_cost:g}{fee_txt} "
+                            f"→ 报价 ${min_usd:.2f}"
+                        )
+
+                    updated = task_store.update_task(
+                        task_id,
+                        source_cost_cny=min_cost,
+                        cost_cny=round(min_cost + express_fee, 2),
+                        quote_usd=min_usd,
+                        freight_cny=min_rec["freight_cny"],
+                        profit_cny=min_rec["profit_cny"],
+                        channel=min_rec["channel"],
+                        logistics_attr=min_rec["logistics_attr"],
+                        quote_source="auto_1688_calculated",
+                        result_json=json.dumps(merged_preview, ensure_ascii=False),
+                        stage_message=stage_msg,
+                    )
+                    if updated:
+                        await broadcast_event("progress", updated)
+                    print(
+                        f"[Mac-Terminal] [PRICE] [工位#{worker_slot + 1}] 任务 [{task_id}] "
+                        f"多规格算价: {len(variant_quotes)} 规格/{distinct_usd_count} 档 "
+                        f"¥{min_cost:g}~¥{max_cost:g}{fee_txt} → ${min_usd:.2f}~${max_usd:.2f} ({min_rec['channel']})"
+                    )
+                    return {
+                        "variant_quotes": variant_quotes,
+                        "min_cost": min_cost,
+                        "max_cost": max_cost,
+                        "min_usd": min_usd,
+                        "max_usd": max_usd,
+                        "distinct_usd_count": distinct_usd_count,
+                        "fallback_usd": max_usd,
+                    }
+
                 auto_fetch_cost = (
                     task.get("quote_source") == "auto_1688_pending"
                     or (float(task.get("quote_usd") or 0) <= 0 and task.get("cost_cny") is None)
@@ -709,6 +828,8 @@ def create_app(
                         runner_kwargs["on_metadata"] = on_metadata
                     if "on_source_cost" in sig.parameters or has_var_kw:
                         runner_kwargs["on_source_cost"] = on_source_cost
+                    if "on_variant_costs" in sig.parameters or has_var_kw:
+                        runner_kwargs["on_variant_costs"] = on_variant_costs
                 except Exception:
                     pass
 
@@ -736,7 +857,12 @@ def create_app(
                     if meta_task:
                         task = meta_task
 
-                # Refresh task after any on_source_cost / on_metadata updates before exporting quote workbook
+                # Refresh task after any on_source_cost / on_variant_costs / on_metadata updates before exporting quote workbook
+                if latest_variant_data:
+                    if not result.get("variant_quotes"):
+                        result["variant_quotes"] = latest_variant_data["variant_quotes"]
+                    if not result.get("variant_price_range"):
+                        result["variant_price_range"] = latest_variant_data["variant_price_range"]
                 if auto_fetch_cost and result.get("source_cost_cny") is not None:
                     cur_check = task_store.get_task(task_id) or task
                     if float(cur_check.get("quote_usd") or 0) <= 0:
