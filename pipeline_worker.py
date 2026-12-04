@@ -438,7 +438,7 @@ async def _attempt_mabang_login(
         return True
 
     if headless_mabang:
-        raise RuntimeError("马帮 ERP 登录态已失效，请在 Mac 浏览器中重新登录马帮后重试")
+        raise RuntimeError("马帮 ERP 登录态已失效，请临时用 python3 server.py --show-mabang 启动完成登录后再切回无头模式")
 
     await _notify(
         on_progress,
@@ -805,7 +805,7 @@ async def execute_mabang_pipeline(
     stop_before_ak: bool = False,
     resume_mabang_result: Optional[Dict[str, Any]] = None,
     confirmed_variants: Optional[List[Dict[str, Any]]] = None,
-    headless_mabang: bool = False,
+    headless_mabang: bool = True,
     headless_ak: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     on_metadata: Optional[Callable[[Dict[str, str]], Awaitable[None]]] = None,

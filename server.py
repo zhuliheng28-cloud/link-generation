@@ -478,7 +478,7 @@ def create_app(
     store: Optional[TaskStore] = None,
     worker_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
     port: int = 8888,
-    headless_mabang: bool = False,
+    headless_mabang: bool = True,
     headless_ak: bool = True,
     data_dir: Optional[str] = None,
     sync_dist_on_startup: Optional[bool] = None,
@@ -1882,6 +1882,9 @@ async def run_server(host: str, port: int, headless_mabang: bool, headless_ak: b
         print(f"  Windows 客户端安装包下载 : http://{ip}:{port}/download/client.zip")
     print(f"  本机调试地址             : http://127.0.0.1:{port}")
     print(f"  本地客户端同步目录       : {os.path.join(BASE_DIR, 'dist_client')}")
+    mb_mode = "无头隐藏" if headless_mabang else "显示窗口"
+    ak_mode = "无头隐藏" if headless_ak else "显示窗口"
+    print(f"  浏览器运行模式           : 马帮={mb_mode} / AK={ak_mode}")
     print("============================================================\n")
 
     try:
@@ -1900,12 +1903,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Mac Central Collection & Quote Sync Server")
     parser.add_argument("--host", default=os.getenv("SERVER_HOST", "0.0.0.0"), help="Bind host (use 127.0.0.1 for local-only tests)")
     parser.add_argument("--port", type=int, default=int(os.getenv("SERVER_PORT", "8888")), help="Port number")
-    parser.add_argument("--headless-mabang", action="store_true", help="Run Mabang browser headless")
-    parser.add_argument("--show-ak", action="store_true", help="Show AK browser window instead of headless")
+    parser.add_argument("--headless-mabang", action="store_true", help="(Deprecated: Mabang is now headless by default)")
+    parser.add_argument("--show-mabang", action="store_true", help="Show Mabang browser window for debugging/login")
+    parser.add_argument("--show-ak", action="store_true", help="Show AK browser window for debugging/login")
     args = parser.parse_args()
 
+    headless_mabang = not args.show_mabang
+    headless_ak = not args.show_ak
     try:
-        asyncio.run(run_server(args.host, args.port, args.headless_mabang, not args.show_ak))
+        asyncio.run(run_server(args.host, args.port, headless_mabang, headless_ak))
     except KeyboardInterrupt:
         print("\n[Mac-Terminal] 服务已安全退出。")
 
