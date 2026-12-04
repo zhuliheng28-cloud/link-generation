@@ -424,7 +424,7 @@ $lMargin = New-Object System.Windows.Forms.Label; $lMargin.Text = "利润率(%):
 $tMargin = New-Object System.Windows.Forms.TextBox; $tMargin.Text = "20"; $tMargin.Location = New-Object System.Drawing.Point(420, 103); $tMargin.Size = New-Object System.Drawing.Size(52, 24); $card.Controls.Add($tMargin)
 
 $lRate = New-Object System.Windows.Forms.Label; $lRate.Text = "汇率:"; $lRate.Location = New-Object System.Drawing.Point(482, 106); $lRate.AutoSize = $true; $card.Controls.Add($lRate)
-$tRate = New-Object System.Windows.Forms.TextBox; $tRate.Text = "6.8"; $tRate.Location = New-Object System.Drawing.Point(524, 103); $tRate.Size = New-Object System.Drawing.Size(54, 24); $card.Controls.Add($tRate)
+$tRate = New-Object System.Windows.Forms.TextBox; $tRate.Text = "6.66"; $tRate.Location = New-Object System.Drawing.Point(524, 103); $tRate.Size = New-Object System.Drawing.Size(54, 24); $card.Controls.Add($tRate)
 
 $lDirect = New-Object System.Windows.Forms.Label; $lDirect.Text = "或直接报价($):"; $lDirect.Location = New-Object System.Drawing.Point(590, 106); $lDirect.AutoSize = $true; $card.Controls.Add($lDirect)
 $tDirect = New-Object System.Windows.Forms.TextBox; $tDirect.Location = New-Object System.Drawing.Point(690, 103); $tDirect.Size = New-Object System.Drawing.Size(86, 24); $card.Controls.Add($tDirect)
@@ -833,7 +833,7 @@ class ClientApp(tk.Tk):
         self.weight_var = tk.StringVar(value="680")
         self.unit_var = tk.StringVar(value="g")
         self.margin_var = tk.StringVar(value="20")
-        self.rate_var = tk.StringVar(value="6.8")
+        self.rate_var = tk.StringVar(value="6.66")
         self.direct_var = tk.StringVar()
         self.cat_var = tk.StringVar(value="自动判断")
         self.ship_var = tk.StringVar(value="普货 包邮")

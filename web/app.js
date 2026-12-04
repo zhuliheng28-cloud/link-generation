@@ -718,7 +718,7 @@
           confirm_variants: true,
           domestic_shipping_cny: getSelectedExpressFee(),
           margin_pct: parseFloat(els.marginPct.value || "20"),
-          exchange_rate: parseFloat(els.exchangeRate.value || "6.8"),
+          exchange_rate: parseFloat(els.exchangeRate.value || "6.66"),
           country: els.countrySelect.value,
           preference: els.channelPref.value,
           shipping_template: shippingTpl,
@@ -734,7 +734,7 @@
           weight_value: parseFloat(els.weightVal.value),
           weight_unit: els.weightUnit.value,
           margin_pct: parseFloat(els.marginPct.value || "20"),
-          exchange_rate: parseFloat(els.exchangeRate.value || "6.8"),
+          exchange_rate: parseFloat(els.exchangeRate.value || "6.66"),
           country: els.countrySelect.value,
           preference: els.channelPref.value,
           shipping_template: shippingTpl,
@@ -748,7 +748,7 @@
         weight_value: parseFloat(els.weightVal.value),
         weight_unit: els.weightUnit.value,
         margin_pct: parseFloat(els.marginPct.value || "20"),
-        exchange_rate: parseFloat(els.exchangeRate.value || "6.8"),
+        exchange_rate: parseFloat(els.exchangeRate.value || "6.66"),
         country: els.countrySelect.value,
         preference: els.channelPref.value,
         shipping_template: shippingTpl,
@@ -797,7 +797,7 @@
     const cost = parseFloat(els.costCny.value);
     const weight = parseFloat(els.weightVal.value);
     const margin = parseFloat(els.marginPct.value || "20");
-    const rate = parseFloat(els.exchangeRate.value || "6.8");
+    const rate = parseFloat(els.exchangeRate.value || "6.66");
     const urls = parseUrlsInput(els.sourceUrls.value);
     try {
       const res = await fetch("/api/quote/export-preview.xlsx", {
@@ -1520,7 +1520,7 @@
             weight_value: task.weight_g,
             weight_unit: "g",
             margin_pct: task.margin_pct ?? 20,
-            exchange_rate: task.exchange_rate ?? 6.8,
+            exchange_rate: task.exchange_rate ?? 6.66,
             country: task.country || "巴西",
             preference: task.preference || "Aliexpress 普货",
           }),
@@ -1703,7 +1703,7 @@
           headers: { "Content-Type": "application/json; charset=utf-8" },
           body: JSON.stringify({
             items: toCalc.map((x) => ({ cost_cny: x.cost_cny, weight_g: x.weight_g })),
-            exchange_rate: Number(task.exchange_rate || 6.8),
+            exchange_rate: Number(task.exchange_rate || 6.66),
             margin_pct: Number(task.margin_pct ?? 20),
             country: task.country || "巴西",
             preference: task.preference || "Aliexpress 普货",

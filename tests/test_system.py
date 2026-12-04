@@ -43,7 +43,7 @@ class QuoteEngineTests(unittest.TestCase):
             cost_cny=65,
             weight_value=680,
             weight_unit="g",
-            exchange_rate=6.8,
+            exchange_rate=6.66,
             margin_pct=20,
             country="巴西",
             preference="普货最低",
@@ -57,9 +57,9 @@ class QuoteEngineTests(unittest.TestCase):
             self.assertEqual(ch["channel"], exp[3])
             self.assertEqual(ch["logistics_attr"], exp[4])
 
-        # Recommended 普货最低 should be 3CQ-普货 ($28.25)
+        # Recommended 普货最低 should be 3CQ-普货 ($28.84 at 6.66)
         self.assertEqual(calc["recommended"]["channel"], "3CQ-普货")
-        self.assertEqual(calc["recommended"]["quote_usd"], 28.25)
+        self.assertEqual(calc["recommended"]["quote_usd"], 28.84)
 
     def test_weight_units_and_fractional_gap(self):
         c_g = quote_engine.calculate_quote(cost_cny=50, weight_value=500, weight_unit="g")
@@ -73,10 +73,10 @@ class QuoteEngineTests(unittest.TestCase):
     def test_channel_preferences(self):
         c_def = quote_engine.calculate_quote(65, 680)
         self.assertEqual(c_def["recommended"]["channel"], "Aliexpress 普货")
-        self.assertEqual(c_def["recommended"]["quote_usd"], 31.11)
+        self.assertEqual(c_def["recommended"]["quote_usd"], 31.76)
         c_gen = quote_engine.calculate_quote(65, 680, preference="普货最低")
         self.assertEqual(c_gen["recommended"]["channel"], "3CQ-普货")
-        self.assertEqual(c_gen["recommended"]["quote_usd"], 28.25)
+        self.assertEqual(c_gen["recommended"]["quote_usd"], 28.84)
         c_bat = quote_engine.calculate_quote(65, 680, preference="带电最低")
         self.assertTrue("带电" in c_bat["recommended"]["logistics_attr"] or "电池" in c_bat["recommended"]["logistics_attr"])
         c_spc = quote_engine.calculate_quote(65, 680, preference="特货最低")
@@ -104,7 +104,7 @@ class QuoteEngineTests(unittest.TestCase):
         parsed = quote_engine.parse_uploaded_file("新报价表20230504(3).xlsm", raw_xlsm, fallback_url="https://detail.1688.com/offer/123456.html")
         self.assertEqual(parsed["format"], "quote_template")
         self.assertEqual(len(parsed["items"]), 1)
-        self.assertEqual(parsed["items"][0]["quote_usd"], 31.11)
+        self.assertEqual(parsed["items"][0]["quote_usd"], 31.76)
         self.assertEqual(parsed["items"][0]["channel"], "Aliexpress 普货")
         self.assertEqual(parsed["items"][0]["weight_g"], 680.0)
 
@@ -114,7 +114,7 @@ class QuoteEngineTests(unittest.TestCase):
             fallback_url="https://detail.1688.com/offer/123456.html",
             preference="普货最低",
         )
-        self.assertEqual(parsed_gen["items"][0]["quote_usd"], 28.25)
+        self.assertEqual(parsed_gen["items"][0]["quote_usd"], 28.84)
 
         # Modify ONLY C3 (margin_pct=30) without running Excel macro -> engine must detect stale F3 and recalculate!
         wb_margin = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
@@ -124,7 +124,7 @@ class QuoteEngineTests(unittest.TestCase):
         wb_margin.close()
         parsed_margin = quote_engine.parse_uploaded_file("margin_only.xlsm", out_m.getvalue(), fallback_url="https://detail.1688.com/offer/777.html")
         self.assertEqual(parsed_margin["items"][0]["quote_source"], "auto_recalculated")
-        self.assertGreater(parsed_margin["items"][0]["quote_usd"], 28.25)
+        self.assertGreater(parsed_margin["items"][0]["quote_usd"], 28.84)
 
         # Ambiguous E3=3.0kg (>2.0kg ceiling and <10g) must fail cleanly instead of treating as 3g
         wb_3kg = openpyxl.load_workbook(io.BytesIO(raw_xlsm), keep_vba=True)
@@ -1329,7 +1329,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_bad = await self.client.post("/api/tasks", json={"url": "javascript:alert(1)", "quote_usd": 10})
         self.assertEqual(r_bad.status, 400)
 
-        # 3. Submit Taobao URL with default Aliexpress 普货 calc (cost=65, weight=680g -> $31.11)
+        # 3. Submit Taobao URL with default Aliexpress 普货 calc (cost=65, weight=680g, rate=6.66 -> $31.76)
         r_sub = await self.client.post(
             "/api/tasks",
             json={
@@ -1344,7 +1344,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(r_sub.status, 200)
         sub_json = await r_sub.json()
         task_id = sub_json["task"]["task_id"]
-        self.assertEqual(sub_json["task"]["quote_usd"], 31.11)
+        self.assertEqual(sub_json["task"]["quote_usd"], 31.76)
         self.assertEqual(sub_json["task"]["channel"], "Aliexpress 普货")
         self.assertEqual(sub_json["task"]["platform"], "taobao")
 
@@ -1411,7 +1411,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         r_up = await self.client.post("/api/quote/parse-file", data=form)
         self.assertEqual(r_up.status, 200)
         up_json = await r_up.json()
-        self.assertEqual(up_json["items"][0]["quote_usd"], 31.11)
+        self.assertEqual(up_json["items"][0]["quote_usd"], 31.76)
         self.assertEqual(up_json["items"][0]["channel"], "Aliexpress 普货")
 
         from email.header import Header
@@ -1464,7 +1464,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         )
         self.assertEqual(r_prev.status, 200)
         wb_prev = openpyxl.load_workbook(io.BytesIO(await r_prev.read()))
-        self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 31.1097, places=3)
+        self.assertAlmostEqual(float(wb_prev["Sheet1"]["F3"].value), 31.7636, places=3)
         wb_prev.close()
 
         # 10. Auto-retry once on transient failure + persistent Failure & manual Retry + 3-worker parallelism + /api/info
@@ -1518,7 +1518,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         # Verify weight_g=680.0 was forwarded to pipeline_runner for AK batch weight update
         self.assertEqual(self.seen_weights.get("https://item.taobao.com/item.htm?id=776655"), 680.0)
 
-        # Verify 1688 auto-fetch cost mode + domestic express fee (+5 -> 60+5=65 -> $31.11, default +3)
+        # Verify 1688 auto-fetch cost mode + domestic express fee (+5 -> 60+5=65 -> $31.76 at 6.66, default +3)
         r_auto1688 = await self.client.post(
             "/api/tasks",
             json={
@@ -1543,12 +1543,12 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(auto_cur["source_cost_cny"], 60.0)
         self.assertEqual(auto_cur["domestic_shipping_cny"], 5.0)
         self.assertEqual(auto_cur["cost_cny"], 65.0)
-        self.assertEqual(auto_cur["quote_usd"], 31.11)
+        self.assertEqual(auto_cur["quote_usd"], 31.76)
         self.assertEqual(auto_cur["quote_source"], "auto_1688_calculated")
         r_auto_xlsx = await self.client.get(f"/api/tasks/{auto_tid}/quote.xlsx")
         self.assertEqual(r_auto_xlsx.status, 200)
         wb_auto = openpyxl.load_workbook(io.BytesIO(await r_auto_xlsx.read()))
-        self.assertAlmostEqual(float(wb_auto["Sheet1"]["F3"].value), 31.1097, places=3)
+        self.assertAlmostEqual(float(wb_auto["Sheet1"]["F3"].value), 31.7636, places=3)
         wb_auto.close()
 
         # Verify default domestic express fee is 3.0 when omitted in auto_source_cost mode
@@ -1560,7 +1560,7 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(prep_def["domestic_shipping_cny"], 3.0)
         self.assertEqual(prep_def["quote_source"], "auto_1688_pending")
 
-        # Verify per-variant independent pricing (¥25 / ¥45 / ¥62 + ¥3 express -> 3 distinct USD prices up to $31.11)
+        # Verify per-variant independent pricing (¥25 / ¥45 / ¥62 + ¥3 express -> 3 distinct USD prices up to $31.76)
         r_mv = await self.client.post(
             "/api/tasks",
             json={
@@ -1583,8 +1583,8 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertEqual(len(mv_res["variant_quotes"]), 3)
         self.assertEqual(mv_res["variant_price_range"]["min_cost_cny"], 25.0)
         self.assertEqual(mv_res["variant_price_range"]["max_cost_cny"], 62.0)
-        self.assertEqual(mv_res["variant_price_range"]["max_usd"], 31.11)
-        self.assertLess(mv_res["variant_price_range"]["min_usd"], 31.11)
+        self.assertEqual(mv_res["variant_price_range"]["max_usd"], 31.76)
+        self.assertLess(mv_res["variant_price_range"]["min_usd"], 31.76)
         self.assertEqual(mv_res["variant_price_range"]["distinct_count"], 3)
         self.assertEqual(len({v["quote_usd"] for v in mv_res["variant_quotes"]}), 3)
 
@@ -1897,12 +1897,12 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.locator('.fee-pill:has-text("+3元")').click()
                     await asyncio.sleep(0.2)
 
-                    # Switch to manual cost mode: express fee hidden, cost input visible, live quote $31.11
+                    # Switch to manual cost mode: express fee hidden, cost input visible, live quote $31.76 (rate 6.66)
                     await page.locator('input[name="quote_mode"][value="auto"]').check()
                     await asyncio.sleep(0.4)
                     self.assertFalse(await page.locator("#express-fee-field").is_visible())
                     self.assertTrue(await page.locator("#cost-cny-field").is_visible())
-                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$31.11")
+                    self.assertEqual((await page.locator("#preview-quote-usd").inner_text()).strip(), "$31.76")
 
                     # Verify weight > 2000g marks aria-invalid=true and clears when valid
                     await page.locator("#weight-val").fill("2500")
@@ -1916,7 +1916,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await asyncio.sleep(0.5)
                     self.assertEqual(await page.locator("#weight-val").get_attribute("aria-invalid"), "false")
                     updated_price = (await page.locator("#preview-quote-usd").inner_text()).strip()
-                    self.assertNotEqual(updated_price, "$31.11")
+                    self.assertNotEqual(updated_price, "$31.76")
                     self.assertTrue(updated_price.startswith("$"))
 
                     # Verify above-the-fold ergonomics: submit button visible without scrolling at 1366x860 & advanced options collapsed
@@ -2034,7 +2034,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     mob_overflow = await page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
                     self.assertLessEqual(mob_overflow["sw"], mob_overflow["cw"] + 2)
 
-                    # Restore desktop viewport, test default 1688 auto-price (+3 express fee -> 62+3=65 -> $31.11) + thumbnail + owner filter
+                    # Restore desktop viewport, test default 1688 auto-price (+3 express fee -> 62+3=65 -> $31.76 at 6.66) + thumbnail + owner filter
                     await page.set_viewport_size({"width": 1366, "height": 860})
                     await page.locator("#tab-manual").click()
                     await page.locator('input[name="quote_mode"][value="auto_source"]').check()
@@ -2050,7 +2050,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     tbody_text = await page.locator("#tasks-tbody").inner_text()
                     self.assertIn("1688 极简银饰戒指", tbody_text)
                     self.assertIn("¥62+¥3", tbody_text)
-                    self.assertIn("$31.11", tbody_text)
+                    self.assertIn("$31.76", tbody_text)
                     self.assertIn("小王-Win", await page.locator("#tasks-tbody .owner-tag.is-mine").first.inner_text())
 
                     # Verify owner filter isolates current device's tasks cleanly
@@ -2086,7 +2086,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await page.locator("#btn-submit-manual").click()
                     await asyncio.sleep(0.6)
                     mv_row_text = await page.locator("#tasks-tbody tr").first.inner_text()
-                    self.assertIn("~$31.11", mv_row_text)
+                    self.assertIn("~$31.76", mv_row_text)
                     self.assertIn("¥30~¥62+¥3", mv_row_text)
                     await page.locator('#tasks-tbody tr:first-child button:has-text("明细")').click()
                     await page.locator("#detail-dialog[open]").wait_for(state="visible", timeout=3000)
@@ -2094,7 +2094,7 @@ class PlaywrightWebUITests(unittest.TestCase):
                     self.assertIn("各规格分开报价", dlg_text)
                     self.assertIn("Black / M (UI1-Black-M)", dlg_text)
                     self.assertIn("Black / 2XL (UI1-Black-2XL)", dlg_text)
-                    self.assertIn("$31.11", dlg_text)
+                    self.assertIn("$31.76", dlg_text)
                     await page.locator('#detail-dialog button:has-text("关闭")').click()
 
                     # Verify 4th mode (自动取价+分变体重量) end-to-end: hides weight/cost, pauses at WAITING_CONFIRM,

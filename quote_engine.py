@@ -141,7 +141,7 @@ def load_rate_table(template_path: str = DEFAULT_TEMPLATE_PATH) -> Dict[str, Any
 
     defaults = {
         "country": str(cell(3, 1) or "巴西").strip(),
-        "exchange_rate": float(cell(3, 2) or 6.8),
+        "exchange_rate": float(cell(3, 2) or 6.66),
         "margin_pct": float(cell(3, 3) or 20.0),
         "sample_cost_cny": float(cell(3, 4) or 65.0),
         "sample_weight_kg": float(cell(3, 5) or 0.68),
@@ -294,7 +294,7 @@ def calculate_quote(
     cost_cny: float,
     weight_value: float,
     weight_unit: str = "g",
-    exchange_rate: float = 6.8,
+    exchange_rate: float = 6.66,
     margin_pct: float = 20.0,
     country: str = "巴西",
     preference: str = "Aliexpress 普货",
@@ -485,7 +485,7 @@ def _parse_single_template_sheet(
 
     country = str(cell(3, 1) or "巴西").strip()
     raw_rate = _to_float(cell(3, 2))
-    exchange_rate = raw_rate if (raw_rate is not None and raw_rate > 0) else 6.8
+    exchange_rate = raw_rate if (raw_rate is not None and raw_rate > 0) else 6.66
     margin_pct = _to_float(cell(3, 3))
     if margin_pct is None:
         margin_pct = 20.0
@@ -545,17 +545,17 @@ def _parse_single_template_sheet(
         rec = calc["recommended"]
         item["channels"] = calc["channels"]
 
-        # Check whether uploaded F3 matches the template's default cached sample (28.25077399380805)
+        # Check whether uploaded F3 matches the template's default cached sample (legacy 6.8 or current 6.66)
         inputs_match_template_defaults = (
             item["country"] == "巴西"
-            and abs(exchange_rate - 6.8) < 1e-6
+            and (abs(exchange_rate - 6.66) < 1e-6 or abs(exchange_rate - 6.8) < 1e-6)
             and abs(margin_pct - 20.0) < 1e-6
             and abs(cost_cny - 65.0) < 1e-6
             and abs(item["weight_kg"] - 0.68) < 1e-4
         )
         is_stale_template_sample = (
             pre_quote_usd is not None
-            and abs(pre_quote_usd - 28.25077399380805) < 0.01
+            and (abs(pre_quote_usd - 28.84463410779199) < 0.01 or abs(pre_quote_usd - 28.25077399380805) < 0.01)
             and not inputs_match_template_defaults
         )
 
@@ -780,7 +780,7 @@ def _parse_tabular_rows(
         if margin_val is None:
             margin_val = 20.0
         raw_rate = _to_float(get_cell(idx_rate))
-        rate_val = raw_rate if (raw_rate is not None and raw_rate > 0) else 6.8
+        rate_val = raw_rate if (raw_rate is not None and raw_rate > 0) else 6.66
         country_val = normalize_country(str(get_cell(idx_country) or "巴西"))
         pref_val = str(get_cell(idx_pref) or default_preference or "Aliexpress 普货").strip() or "Aliexpress 普货"
         ship_tpl = str(get_cell(idx_ship_tpl) or default_shipping_template or "普货 包邮").strip() or "普货 包邮"
@@ -1010,7 +1010,7 @@ def build_task_quote_workbook(task: Dict[str, Any]) -> openpyxl.Workbook:
     weight_g = task.get("weight_g")
     if weight_kg is None and weight_g is not None:
         weight_kg = round(float(weight_g) / 1000.0, 4)
-    rate = float(task.get("exchange_rate") or 6.8)
+    rate = float(task.get("exchange_rate") or 6.66)
     margin = float(task.get("margin_pct") if task.get("margin_pct") is not None else 20.0)
     country = task.get("country") or "巴西"
     selected_channel = (task.get("channel") or "").strip()
@@ -1210,7 +1210,7 @@ def generate_batch_template_csv_utf8_bom() -> bytes:
     ])
     writer.writerow([
         "https://detail.1688.com/offer/677369913977.html",
-        "65", "680", "20", "6.8", "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "按克重和成本自动计算示例"
+        "65", "680", "20", "6.66", "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "按克重和成本自动计算示例"
     ])
     writer.writerow([
         "https://detail.1688.com/offer/897028855732.html",
@@ -1235,7 +1235,7 @@ def generate_batch_template_xlsx_bytes() -> bytes:
         c.font = font
     ws.append([
         "https://detail.1688.com/offer/677369913977.html",
-        65, 680, 20, 6.8, "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "留空直接报价则按成本和克重自动套用报价表"
+        65, 680, 20, 6.66, "巴西", "Aliexpress 普货", "", "普货 包邮", "自动判断", "留空直接报价则按成本和克重自动套用报价表"
     ])
     ws.append([
         "https://detail.1688.com/offer/897028855732.html",

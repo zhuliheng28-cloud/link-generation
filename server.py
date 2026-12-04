@@ -285,7 +285,7 @@ def prepare_task_payload(raw: Dict[str, Any], default_client: str = "Win-Worksta
     note = str(raw.get("note") or "").strip()[:300]
     country = str(raw.get("country") or "巴西").strip() or "巴西"
     preference = str(raw.get("preference") or "Aliexpress 普货").strip() or "Aliexpress 普货"
-    exchange_rate = _finite_float(raw.get("exchange_rate") if raw.get("exchange_rate") is not None else 6.8, "汇率")
+    exchange_rate = _finite_float(raw.get("exchange_rate") if raw.get("exchange_rate") is not None else 6.66, "汇率")
     if exchange_rate <= 0:
         raise ValueError("汇率必须大于 0")
     margin_pct = _finite_float(raw["margin_pct"] if raw.get("margin_pct") is not None else 20.0, "利润率")
@@ -679,7 +679,7 @@ def create_app(
                         cost_cny=total_cost,
                         weight_value=float(cur_t["weight_g"]),
                         weight_unit="g",
-                        exchange_rate=float(cur_t.get("exchange_rate") or 6.8),
+                        exchange_rate=float(cur_t.get("exchange_rate") or 6.66),
                         margin_pct=float(cur_t.get("margin_pct") if cur_t.get("margin_pct") is not None else 20.0),
                         country=str(cur_t.get("country") or "巴西"),
                         preference=str(cur_t.get("preference") or "Aliexpress 普货"),
@@ -713,7 +713,7 @@ def create_app(
                         return None
                     express_fee = round(float(cur_t.get("domestic_shipping_cny") or 0.0), 2)
                     weight_val = float(cur_t["weight_g"])
-                    ex_rate = float(cur_t.get("exchange_rate") or 6.8)
+                    ex_rate = float(cur_t.get("exchange_rate") or 6.66)
                     m_pct = float(cur_t.get("margin_pct") if cur_t.get("margin_pct") is not None else 20.0)
                     ctry = str(cur_t.get("country") or "巴西")
                     pref = str(cur_t.get("preference") or "Aliexpress 普货")
@@ -1106,7 +1106,7 @@ def create_app(
                 cost_cny=_finite_float(body["cost_cny"], "成本"),
                 weight_value=_finite_float(body["weight_value"], "重量"),
                 weight_unit=str(body.get("weight_unit") or "g"),
-                exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.66, "汇率"),
                 margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
                 country=str(body.get("country") or "巴西"),
                 preference=str(body.get("preference") or "Aliexpress 普货"),
@@ -1124,7 +1124,7 @@ def create_app(
             items = body.get("items")
             if not isinstance(items, list):
                 return json_utf8({"error": "items 必须是数组"}, status=400)
-            ex_rate = _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率")
+            ex_rate = _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.66, "汇率")
             m_pct = _finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率")
             ctry = str(body.get("country") or "巴西")
             pref = str(body.get("preference") or "Aliexpress 普货")
@@ -1180,7 +1180,7 @@ def create_app(
                     "task_id": "PREVIEW",
                     "url": str(body.get("url") or "").strip(),
                     "country": str(body.get("country") or "巴西").strip() or "巴西",
-                    "exchange_rate": _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                    "exchange_rate": _finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.66, "汇率"),
                     "margin_pct": _finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
                     "quote_usd": q_usd,
                     "channel": "已算好报价",
@@ -1192,7 +1192,7 @@ def create_app(
                     cost_cny=_finite_float(body["cost_cny"], "成本"),
                     weight_value=_finite_float(body["weight_value"], "重量"),
                     weight_unit=str(body.get("weight_unit") or "g"),
-                    exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.8, "汇率"),
+                    exchange_rate=_finite_float(body.get("exchange_rate") if body.get("exchange_rate") is not None else 6.66, "汇率"),
                     margin_pct=_finite_float(body["margin_pct"] if body.get("margin_pct") is not None else 20.0, "利润率"),
                     country=str(body.get("country") or "巴西"),
                     preference=str(body.get("preference") or "Aliexpress 普货"),
@@ -1373,7 +1373,7 @@ def create_app(
                 raise ValueError("请至少确认一个规格的重量与售价")
 
             express_fee = round(float(task.get("domestic_shipping_cny") or 0.0), 2)
-            ex_rate = float(task.get("exchange_rate") or 6.8)
+            ex_rate = float(task.get("exchange_rate") or 6.66)
             m_pct = float(task.get("margin_pct") if task.get("margin_pct") is not None else 20.0)
             ctry = str(task.get("country") or "巴西")
             pref = str(task.get("preference") or "Aliexpress 普货")
