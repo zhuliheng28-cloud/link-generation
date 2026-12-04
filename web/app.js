@@ -81,6 +81,8 @@
     uploadPreviewBody: document.getElementById("upload-preview-body"),
     uploadFeedback: document.getElementById("upload-feedback"),
     queueStatsSummary: document.getElementById("queue-stats-summary"),
+    btnArchiveCompleted: document.getElementById("btn-archive-completed"),
+    filterChipArchived: document.getElementById("filter-chip-archived"),
     ownerFilter: document.getElementById("owner-filter"),
     filterForm: document.getElementById("filter-form"),
     searchInput: document.getElementById("search-input"),
@@ -1035,15 +1037,17 @@
   function syncOwnerFilterOptions() {
     if (!els.ownerFilter) return;
     const myName = getCurrentDeviceName();
+    const isArchivedView = state.statusFilter === "ARCHIVED";
+    const scopedPool = state.tasks.filter((t) => (isArchivedView ? Boolean(t.archived) : !t.archived));
     const counts = new Map();
-    for (const t of state.tasks) {
+    for (const t of scopedPool) {
       const owner = (t.client_name || "").trim() || "未命名";
       counts.set(owner, (counts.get(owner) || 0) + 1);
     }
     const myCount = counts.get(myName) || 0;
     const frag = document.createDocumentFragment();
 
-    const optAll = el("option", "", `全部设备 (${state.tasks.length})`);
+    const optAll = el("option", "", `全部设备 (${scopedPool.length})`);
     optAll.value = "ALL";
     frag.appendChild(optAll);
 
@@ -1079,7 +1083,14 @@
       return true;
     });
 
-    const filtered = ownerScoped.filter((t) => {
+    const activeScope = ownerScoped.filter((t) => !t.archived);
+    const archivedScope = ownerScoped.filter((t) => Boolean(t.archived));
+    if (els.filterChipArchived) {
+      els.filterChipArchived.textContent = archivedScope.length > 0 ? `已归档 (${archivedScope.length})` : "已归档";
+    }
+
+    const baseList = sf === "ARCHIVED" ? archivedScope : activeScope;
+    const filtered = baseList.filter((t) => {
       if (sf === "ACTIVE" && t.status !== "QUEUED" && t.status !== "PROCESSING" && t.status !== "WAITING_CONFIRM") return false;
       if (sf === "SUCCESS" && t.status !== "SUCCESS") return false;
       if (sf === "FAILED" && t.status !== "FAILED") return false;
@@ -1103,18 +1114,36 @@
       return hay.includes(q);
     });
 
-    const total = ownerScoped.length;
-    const waitingConfirm = ownerScoped.filter((t) => t.status === "WAITING_CONFIRM").length;
-    const active = ownerScoped.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
-    const success = ownerScoped.filter((t) => t.status === "SUCCESS").length;
-    const failed = ownerScoped.filter((t) => t.status === "FAILED").length;
+    const total = activeScope.length;
+    const waitingConfirm = activeScope.filter((t) => t.status === "WAITING_CONFIRM").length;
+    const active = activeScope.filter((t) => t.status === "QUEUED" || t.status === "PROCESSING").length;
+    const success = activeScope.filter((t) => t.status === "SUCCESS").length;
+    const failed = activeScope.filter((t) => t.status === "FAILED").length;
     const scopePrefix = of === "__MINE__" ? `${myName}：` : (of !== "ALL" ? `${of}：` : "");
     const waitPart = waitingConfirm > 0 ? ` · 待确认 ${waitingConfirm}` : "";
-    els.queueStatsSummary.textContent = `${scopePrefix}共 ${total} · 进行中 ${active}${waitPart} · 已上架 ${success} · 异常 ${failed}`;
+    const archPart = archivedScope.length > 0 ? ` · 已归档 ${archivedScope.length}` : "";
+    els.queueStatsSummary.textContent = `${scopePrefix}共 ${total} · 进行中 ${active}${waitPart} · 已上架 ${success} · 异常 ${failed}${archPart}`;
+
+    if (els.btnArchiveCompleted) {
+      const showBatchArch = sf !== "ARCHIVED" && success > 0;
+      els.btnArchiveCompleted.hidden = !showBatchArch;
+      if (!showBatchArch || els.btnArchiveCompleted.dataset.armed !== "1") {
+        els.btnArchiveCompleted.dataset.armed = "0";
+        els.btnArchiveCompleted.className = "btn btn-secondary btn-xs";
+        els.btnArchiveCompleted.textContent = success > 0 ? `归档已上架 (${success})` : "归档已上架";
+      } else {
+        els.btnArchiveCompleted.textContent = `确认归档 ${success} 条`;
+      }
+    }
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
-      const td = el("td", "empty-cell", state.tasks.length === 0 ? "暂无任务，在左侧粘贴链接即可提交" : "没有匹配当前筛选条件的任务");
+      const emptyMsg = sf === "ARCHIVED"
+        ? "暂无已归档任务"
+        : (activeScope.length === 0 && archivedScope.length > 0
+          ? "当前列表已清空，可在「已归档」中查看历史记录"
+          : (state.tasks.length === 0 ? "暂无任务，在左侧粘贴链接即可提交" : "没有匹配当前筛选条件的任务"));
+      const td = el("td", "empty-cell", emptyMsg);
       td.colSpan = 4;
       tr.appendChild(td);
       els.tasksTbody.replaceChildren(tr);
@@ -1124,6 +1153,7 @@
     const frag = document.createDocumentFragment();
     for (const t of filtered) {
       const tr = document.createElement("tr");
+      if (t.archived) tr.className = "is-archived";
       const ownerName = (t.client_name || "").trim() || "未命名";
       const isMine = ownerName === myName;
 
@@ -1314,6 +1344,18 @@
       dlQuote.setAttribute("download", `报价单_${t.task_id}.xlsx`);
       actions.appendChild(dlQuote);
 
+      if (t.archived) {
+        const unarchBtn = el("button", "btn btn-primary btn-xs", "还原");
+        unarchBtn.type = "button";
+        unarchBtn.addEventListener("click", () => setTaskArchived(t.task_id, false));
+        actions.appendChild(unarchBtn);
+      } else if (t.status === "SUCCESS" || t.status === "FAILED" || t.status === "CANCELLED") {
+        const archBtn = el("button", "btn btn-secondary btn-xs", "归档");
+        archBtn.type = "button";
+        archBtn.addEventListener("click", () => setTaskArchived(t.task_id, true));
+        actions.appendChild(archBtn);
+      }
+
       if (t.status !== "PROCESSING") {
         const delBtn = el("button", "btn btn-danger-ghost btn-xs", "删除");
         delBtn.type = "button";
@@ -1433,6 +1475,9 @@
     }
     if (task.error) {
       pairs.push(["异常信息", task.error, true]);
+    }
+    if (task.archived && task.archived_at) {
+      pairs.push(["归档时间", task.archived_at, false]);
     }
 
     for (const [k, v, full] of pairs) {
@@ -2068,6 +2113,49 @@
     }
   }
 
+  async function setTaskArchived(taskId, archived) {
+    try {
+      const action = archived ? "archive" : "unarchive";
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/${action}`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.task) upsertTask(data.task);
+        else await fetchTasks();
+        showToast(archived ? "已归档任务" : "已还原任务", taskId, "info");
+      } else {
+        showToast(archived ? "归档失败" : "还原失败", data.error || "操作失败", "error");
+      }
+    } catch (err) {
+      showToast(archived ? "归档请求失败" : "还原请求失败", err.message, "error");
+    }
+  }
+
+  async function archiveCompletedInScope() {
+    const of = state.ownerFilter;
+    const clientName = of === "__MINE__" ? getCurrentDeviceName() : (of !== "ALL" ? of : "");
+    try {
+      const res = await fetch("/api/tasks/archive-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({
+          statuses: ["SUCCESS"],
+          client_name: clientName || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        await fetchTasks();
+        showToast("批量归档完成", `已归档 ${data.archived_count || 0} 条已上架任务`, "success");
+      } else {
+        showToast("批量归档失败", data.error || "操作失败", "error");
+      }
+    } catch (err) {
+      showToast("批量归档请求失败", err.message, "error");
+    }
+  }
+
   async function deleteTask(taskId) {
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
@@ -2088,7 +2176,7 @@
 
   async function fetchTasks() {
     try {
-      const res = await fetch("/api/tasks");
+      const res = await fetch("/api/tasks?limit=500");
       if (!res.ok) return;
       const tasks = await res.json();
       state.tasks = Array.isArray(tasks) ? tasks : [];
@@ -2301,6 +2389,28 @@
         els.uploadFileInput.dispatchEvent(new Event("change", { bubbles: true }));
       }
     });
+
+    if (els.btnArchiveCompleted) {
+      let archTimer = null;
+      els.btnArchiveCompleted.addEventListener("click", () => {
+        const btn = els.btnArchiveCompleted;
+        if (btn.dataset.armed === "1") {
+          clearTimeout(archTimer);
+          btn.dataset.armed = "0";
+          btn.className = "btn btn-secondary btn-xs";
+          archiveCompletedInScope();
+          return;
+        }
+        btn.dataset.armed = "1";
+        btn.className = "btn btn-primary btn-xs";
+        renderTasks();
+        archTimer = setTimeout(() => {
+          btn.dataset.armed = "0";
+          btn.className = "btn btn-secondary btn-xs";
+          renderTasks();
+        }, 3000);
+      });
+    }
 
     els.statusFilterBtns.forEach((btn) => {
       btn.addEventListener("click", () => {

@@ -1159,6 +1159,16 @@ class StorageAndRecoveryTests(unittest.TestCase):
             cached_hit = migrated.find_cached_thumbnail_for_source("https://detail.1688.com/offer/888888.html?spm=1", "888888")
             self.assertIsNotNone(cached_hit)
             self.assertEqual(cached_hit["thumbnail_file"], "T-OLD-1.jpg")
+            self.assertFalse(old_row["archived"])
+            arch_row = migrated.set_archived("T-OLD-1", True)
+            self.assertTrue(arch_row["archived"])
+            self.assertEqual(len(migrated.list_tasks(archived=False)), 0)
+            self.assertEqual(len(migrated.list_tasks(archived=True)), 1)
+            unarch_row = migrated.set_archived("T-OLD-1", False)
+            self.assertFalse(unarch_row["archived"])
+            batch_arch = migrated.archive_batch(statuses=["SUCCESS"], client_name="Win")
+            self.assertEqual(len(batch_arch), 1)
+            self.assertEqual(len(migrated.list_tasks(archived=True)), 1)
 
 
 class ServerApiAndBrowserTests(AioHTTPTestCase):
@@ -1729,6 +1739,26 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
             await asyncio.sleep(0.05)
         self.assertEqual(cur_after["status"], "SUCCESS")
 
+        # 12. Archive / unarchive single task & scoped batch archive (active task rejected with 409)
+        r_arch = await self.client.post(f"/api/tasks/{after_tid}/archive")
+        self.assertEqual(r_arch.status, 200)
+        self.assertTrue((await r_arch.json())["task"]["archived"])
+        active_ids = [t["task_id"] for t in await (await self.client.get("/api/tasks?archived=0")).json()]
+        archived_ids = [t["task_id"] for t in await (await self.client.get("/api/tasks?archived=1")).json()]
+        self.assertNotIn(after_tid, active_ids)
+        self.assertIn(after_tid, archived_ids)
+        r_unarch = await self.client.post(f"/api/tasks/{after_tid}/unarchive")
+        self.assertEqual(r_unarch.status, 200)
+        self.assertFalse((await r_unarch.json())["task"]["archived"])
+        r_batch_arch = await self.client.post(
+            "/api/tasks/archive-batch",
+            json={"statuses": ["SUCCESS"], "client_name": "Win-测试机器"},
+        )
+        self.assertEqual(r_batch_arch.status, 200)
+        ba_json = await r_batch_arch.json()
+        self.assertIn(task_id, ba_json["task_ids"])
+        self.assertNotIn(after_tid, ba_json["task_ids"])
+
 
 class PlaywrightWebUITests(unittest.TestCase):
     def test_web_ui_end_to_end_with_real_browser(self):
@@ -2154,6 +2184,30 @@ class PlaywrightWebUITests(unittest.TestCase):
                     await cancel_btn.wait_for(state="visible", timeout=5000)
                     await cancel_btn.click()
                     await page.locator('#tasks-tbody .status-CANCELLED:has-text("已取消")').first.wait_for(state="visible", timeout=5000)
+
+                    # Verify single-task archive, 已归档 tab view, restore (还原), and batch archive (归档已上架)
+                    before_arch_rows = await page.locator("#tasks-tbody tr").count()
+                    await page.locator('#tasks-tbody button:has-text("归档")').first.click()
+                    await asyncio.sleep(0.35)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), before_arch_rows - 1)
+                    self.assertIn("已归档 (1)", await page.locator("#filter-chip-archived").inner_text())
+                    await page.locator("#filter-chip-archived").click()
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), 1)
+                    await page.locator('#tasks-tbody button:has-text("还原")').first.click()
+                    await asyncio.sleep(0.35)
+                    await page.locator('.filter-chip[data-status="ALL"]').click()
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(await page.locator("#tasks-tbody tr").count(), before_arch_rows)
+                    # Batch archive all completed tasks via two-click inline confirm
+                    arch_batch_btn = page.locator("#btn-archive-completed")
+                    await arch_batch_btn.wait_for(state="visible", timeout=3000)
+                    await arch_batch_btn.click()
+                    self.assertIn("确认归档", await arch_batch_btn.inner_text())
+                    await arch_batch_btn.click()
+                    await asyncio.sleep(0.4)
+                    self.assertTrue(await arch_batch_btn.is_hidden())
+                    self.assertIn("已归档 (", await page.locator("#filter-chip-archived").inner_text())
 
                     await browser.close()
                 await runner.cleanup()

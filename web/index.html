@@ -326,7 +326,10 @@
       <div class="board-toolbar">
         <div class="board-title-row">
           <h2 id="board-heading">采集列表</h2>
-          <span class="stats-inline" id="queue-stats-summary">加载中...</span>
+          <div class="board-title-right">
+            <span class="stats-inline" id="queue-stats-summary">加载中...</span>
+            <button type="button" id="btn-archive-completed" class="btn btn-secondary btn-xs" hidden>归档已上架</button>
+          </div>
         </div>
 
         <div class="board-controls">
@@ -336,6 +339,7 @@
             <button type="button" class="filter-chip" data-status="SUCCESS">已上架</button>
             <button type="button" class="filter-chip" data-status="FAILED">异常</button>
             <button type="button" class="filter-chip" data-status="CANCELLED">已取消</button>
+            <button type="button" class="filter-chip" data-status="ARCHIVED" id="filter-chip-archived">已归档</button>
           </div>
           <div class="board-right-filters">
             <label for="owner-filter" class="visually-hidden">按设备筛选</label>

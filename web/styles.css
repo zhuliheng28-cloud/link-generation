@@ -857,10 +857,22 @@ textarea {
 
 .board-title-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.board-title-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.tasks-table tbody tr.is-archived td,
+.tasks-table tbody tr.is-archived th {
+  background: #fafafa;
 }
 
 .stats-inline {

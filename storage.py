@@ -41,6 +41,8 @@ ALLOWED_UPDATE_FIELDS = {
     "quote_xlsx_path",
     "result_json",
     "error",
+    "archived",
+    "archived_at",
     "updated_at",
     "completed_seq",
 }
@@ -101,6 +103,8 @@ class TaskStore:
                     quote_xlsx_path TEXT,
                     result_json TEXT,
                     error TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    archived_at TEXT NOT NULL DEFAULT '',
                     completed_seq INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -116,11 +120,14 @@ class TaskStore:
                 ("product_image", "TEXT NOT NULL DEFAULT ''"),
                 ("product_title", "TEXT NOT NULL DEFAULT ''"),
                 ("thumbnail_file", "TEXT NOT NULL DEFAULT ''"),
+                ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                ("archived_at", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_seq ON tasks(completed_seq)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived)")
             conn.commit()
 
     def _row_to_dict(self, row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
@@ -139,6 +146,8 @@ class TaskStore:
         d["thumbnail_file"] = thumb
         has_img = bool(thumb or str(d.get("product_image") or "").strip())
         d["thumbnail_url"] = f"/api/tasks/{d['task_id']}/thumbnail" if has_img else ""
+        d["archived"] = bool(d.get("archived"))
+        d["archived_at"] = str(d.get("archived_at") or "")
         return d
 
     def create_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -226,11 +235,23 @@ class TaskStore:
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_dict(row)
 
-    def list_tasks(self, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_tasks(self, limit: int = 100, archived: Optional[bool] = None) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (int(limit),)
-            ).fetchall()
+            if archived is False:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE archived = 0 ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            elif archived is True:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE archived = 1 ORDER BY archived_at DESC, id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tasks ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
             return [self._row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
 
     def list_completed_since(self, since_seq: int = 0) -> List[Dict[str, Any]]:
@@ -325,6 +346,8 @@ class TaskStore:
                 UPDATE tasks SET
                     status = 'QUEUED',
                     stage_message = '已重新加入队列等待执行',
+                    archived = 0,
+                    archived_at = '',
                     error = NULL,
                     updated_at = ?
                 WHERE task_id = ?
@@ -334,6 +357,51 @@ class TaskStore:
             conn.commit()
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_dict(row)
+
+    def set_archived(self, task_id: str, archived: bool) -> Optional[Dict[str, Any]]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET archived = ?, archived_at = ?, updated_at = ? WHERE task_id = ?",
+                (1 if archived else 0, now if archived else "", now, task_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return self._row_to_dict(row)
+
+    def archive_batch(
+        self,
+        statuses: Optional[List[str]] = None,
+        client_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        allowed_terminal = ("SUCCESS", "FAILED", "CANCELLED")
+        target_statuses = [s for s in (statuses or ["SUCCESS"]) if s in allowed_terminal]
+        if not target_statuses:
+            return []
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        placeholders = ",".join("?" for _ in target_statuses)
+        params: List[Any] = list(target_statuses)
+        where = f"archived = 0 AND status IN ({placeholders})"
+        clean_client = str(client_name or "").strip()
+        if clean_client:
+            where += " AND client_name = ?"
+            params.append(clean_client)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(f"SELECT task_id FROM tasks WHERE {where}", params).fetchall()
+            tids = [r["task_id"] for r in rows]
+            if not tids:
+                return []
+            id_placeholders = ",".join("?" for _ in tids)
+            conn.execute(
+                f"UPDATE tasks SET archived = 1, archived_at = ?, updated_at = ? WHERE task_id IN ({id_placeholders})",
+                [now, now] + tids,
+            )
+            conn.commit()
+            updated_rows = conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({id_placeholders}) ORDER BY id DESC",
+                tids,
+            ).fetchall()
+            return [self._row_to_dict(r) for r in updated_rows if r is not None]  # type: ignore[misc]
 
     def delete_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:

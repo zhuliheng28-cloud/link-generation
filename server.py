@@ -1324,10 +1324,16 @@ def create_app(
 
     async def handle_list_tasks(request: web.Request) -> web.Response:
         try:
-            limit = max(1, min(int(request.query.get("limit", "100")), 500))
+            limit = max(1, min(int(request.query.get("limit", "200")), 500))
         except ValueError:
-            limit = 100
-        return json_utf8(task_store.list_tasks(limit=limit))
+            limit = 200
+        arch_q = (request.query.get("archived") or "").strip().lower()
+        archived_filter: Optional[bool] = None
+        if arch_q in ("1", "true", "yes"):
+            archived_filter = True
+        elif arch_q in ("0", "false", "no"):
+            archived_filter = False
+        return json_utf8(task_store.list_tasks(limit=limit, archived=archived_filter))
 
     async def handle_get_task(request: web.Request) -> web.Response:
         task_id = request.match_info["task_id"]
@@ -1558,6 +1564,49 @@ def create_app(
             await broadcast_event("deleted", deleted)
         return json_utf8({"code": 200, "deleted": task_id})
 
+    async def handle_archive_task(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        if task["status"] in ("QUEUED", "PROCESSING", "WAITING_CONFIRM"):
+            return json_utf8({"error": "进行中或待确认的任务不能归档，请先完成或取消"}, status=409)
+        updated = task_store.set_archived(task_id, True)
+        if updated:
+            await broadcast_event("archived", updated)
+        return json_utf8({"code": 200, "task": updated})
+
+    async def handle_unarchive_task(request: web.Request) -> web.Response:
+        task_id = os.path.basename(request.match_info["task_id"])
+        if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
+            return json_utf8({"error": "非法任务编号"}, status=400)
+        task = task_store.get_task(task_id)
+        if not task:
+            return json_utf8({"error": "未找到任务"}, status=404)
+        updated = task_store.set_archived(task_id, False)
+        if updated:
+            await broadcast_event("unarchived", updated)
+        return json_utf8({"code": 200, "task": updated})
+
+    async def handle_archive_batch(request: web.Request) -> web.Response:
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        raw_statuses = body.get("statuses") if isinstance(body, dict) else None
+        statuses = [str(s).strip().upper() for s in raw_statuses] if isinstance(raw_statuses, list) and raw_statuses else ["SUCCESS"]
+        client_name = str(body.get("client_name") or "").strip() if isinstance(body, dict) else ""
+        archived_tasks = task_store.archive_batch(statuses=statuses, client_name=client_name or None)
+        for t in archived_tasks:
+            await broadcast_event("archived", t)
+        return json_utf8({
+            "code": 200,
+            "archived_count": len(archived_tasks),
+            "task_ids": [t["task_id"] for t in archived_tasks],
+        })
+
     async def handle_task_thumbnail(request: web.Request) -> web.Response:
         task_id = os.path.basename(request.match_info["task_id"])
         if not re.match(r"^[A-Za-z0-9_-]{3,40}$", task_id):
@@ -1737,12 +1786,15 @@ def create_app(
     app.router.add_post("/api/quote/parse-file", handle_parse_file)
     app.router.add_post("/api/tasks", handle_create_task)
     app.router.add_post("/api/tasks/batch", handle_create_batch)
+    app.router.add_post("/api/tasks/archive-batch", handle_archive_batch)
     app.router.add_get("/api/tasks", handle_list_tasks)
     app.router.add_get("/api/tasks/{task_id}", handle_get_task)
     app.router.add_delete("/api/tasks/{task_id}", handle_delete_task)
     app.router.add_post("/api/tasks/{task_id}/cancel", handle_cancel_task)
     app.router.add_post("/api/tasks/{task_id}/retry", handle_retry_task)
     app.router.add_post("/api/tasks/{task_id}/confirm-variants", handle_confirm_variants)
+    app.router.add_post("/api/tasks/{task_id}/archive", handle_archive_task)
+    app.router.add_post("/api/tasks/{task_id}/unarchive", handle_unarchive_task)
     app.router.add_get("/api/tasks/{task_id}/quote.xlsx", handle_download_task_quote)
     app.router.add_get("/api/tasks/{task_id}/thumbnail", handle_task_thumbnail)
     app.router.add_get("/api/tasks/{task_id}/error-screenshot", handle_error_screenshot)
