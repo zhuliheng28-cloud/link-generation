@@ -1130,33 +1130,37 @@ def create_app(
             pref = str(body.get("preference") or "Aliexpress 普货")
             max_g = float(load_rate_table().get("max_weight_g") or 2000.0)
             results: List[Dict[str, Any]] = []
-            for it in items[:200]:
+            batch_cache: Dict[Tuple[float, float], Dict[str, Any]] = {}
+            for it in items[:2000]:
                 if not isinstance(it, dict):
                     results.append({"ok": False, "error": "无效条目"})
                     continue
                 try:
-                    c_val = _finite_float(it.get("cost_cny"), "成本")
-                    w_val = _finite_float(it.get("weight_g"), "重量")
+                    c_val = round(_finite_float(it.get("cost_cny"), "成本"), 4)
+                    w_val = round(_finite_float(it.get("weight_g"), "重量"), 4)
                     if c_val < 0 or w_val <= 0:
                         raise ValueError("成本须 ≥ 0 且重量须 > 0")
-                    calc = calculate_quote(
-                        cost_cny=c_val,
-                        weight_value=w_val,
-                        weight_unit="g",
-                        exchange_rate=ex_rate,
-                        margin_pct=m_pct,
-                        country=ctry,
-                        preference=pref,
-                    )
-                    rec = calc["recommended"]
-                    results.append({
-                        "ok": True,
-                        "quote_usd": round(float(rec["quote_usd"]), 2),
-                        "freight_cny": round(float(rec["freight_cny"]), 2),
-                        "profit_cny": round(float(rec["profit_cny"]), 2),
-                        "channel": rec["channel"],
-                        "logistics_attr": rec["logistics_attr"],
-                    })
+                    cache_key = (c_val, w_val)
+                    if cache_key not in batch_cache:
+                        calc = calculate_quote(
+                            cost_cny=c_val,
+                            weight_value=w_val,
+                            weight_unit="g",
+                            exchange_rate=ex_rate,
+                            margin_pct=m_pct,
+                            country=ctry,
+                            preference=pref,
+                        )
+                        rec = calc["recommended"]
+                        batch_cache[cache_key] = {
+                            "ok": True,
+                            "quote_usd": round(float(rec["quote_usd"]), 2),
+                            "freight_cny": round(float(rec["freight_cny"]), 2),
+                            "profit_cny": round(float(rec["profit_cny"]), 2),
+                            "channel": rec["channel"],
+                            "logistics_attr": rec["logistics_attr"],
+                        }
+                    results.append(dict(batch_cache[cache_key]))
                 except Exception as exc:
                     overweight = False
                     try:
