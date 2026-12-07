@@ -22,7 +22,7 @@ if ! python3 -c "import aiohttp, openpyxl, defusedxml, playwright"; then
   exit 1
 fi
 
-python3 server.py --show-ak
+python3 server.py
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then
   echo ""
