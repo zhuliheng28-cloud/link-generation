@@ -1874,8 +1874,16 @@ async def run_server(host: str, port: int, headless_mabang: bool, headless_ak: b
     app = create_app(port=port, headless_mabang=headless_mabang, headless_ak=headless_ak)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, host=host, port=port)
-    await site.start()
+    bind_host = None if host in ("0.0.0.0", "", "*") else host
+    try:
+        site = web.TCPSite(runner, host=bind_host, port=port)
+        await site.start()
+    except OSError:
+        if bind_host is None:
+            site = web.TCPSite(runner, host="0.0.0.0", port=port)
+            await site.start()
+        else:
+            raise
 
     lan_ips = detect_lan_ips()
     host_local = socket.gethostname()
