@@ -1294,6 +1294,13 @@ async def apply_ak_variant_prices(
     }
 
 
+async def _safe_count(locator) -> int:
+    try:
+        return await locator.count()
+    except Exception:
+        return 0
+
+
 async def _ensure_ak_backend_logged_in(
     page,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
@@ -1301,29 +1308,41 @@ async def _ensure_ak_backend_logged_in(
     """
     Handle AK backend session expiry transparently, including the Arco '强制登出 / 您的访问权限已过期'
     modal overlay that stays on /product/product-management and blocks all clicks underneath.
+    Safe against full-page redirects / 'Execution context was destroyed' during modal click & login.
     Returns True if a re-login was performed.
     """
     forced_logout_re = re.compile(r"强制登出|访问权限已过期|请重新登录|登录已过期")
     logout_modal = page.locator(".arco-modal:visible").filter(has_text=forced_logout_re).first
-    had_logout_modal = await logout_modal.count() > 0
+    had_logout_modal = await _safe_count(logout_modal) > 0
     if had_logout_modal:
         await _notify(on_progress, "AK_LOGIN", "检测到 AK 后台权限过期（强制登出），正在点击确定并自动重新登录...")
         ok_btn = logout_modal.locator('button:has-text("确定"), button:has-text("重新登录"), .arco-btn-primary').first
-        if await ok_btn.count() > 0:
+        if await _safe_count(ok_btn) > 0:
             try:
                 await ok_btn.click(timeout=8000)
             except Exception:
-                await ok_btn.click(force=True, timeout=5000)
-        for _ in range(12):
+                try:
+                    await ok_btn.click(force=True, timeout=5000)
+                except Exception:
+                    pass
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=12000)
+        except Exception:
+            pass
+        for _ in range(20):
             await asyncio.sleep(0.5)
-            if "login" in (page.url or "").lower() or await page.locator('input[placeholder*="用户名"]').count() > 0:
+            if await _safe_count(page.locator('input[placeholder*="用户名"]')) > 0:
                 break
-        if "login" not in (page.url or "").lower() and await page.locator('input[placeholder*="用户名"]').count() == 0:
+        if await _safe_count(page.locator('input[placeholder*="用户名"]')) == 0:
             await _goto_with_retry(page, "https://ht-web.akdropshipping.com/login", timeout=45000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=12000)
+            except Exception:
+                pass
             await asyncio.sleep(2.5)
 
     user_inp = page.locator('input[placeholder*="用户名"]').first
-    needs_login = had_logout_modal or ("login" in (page.url or "").lower()) or (await user_inp.count() > 0)
+    needs_login = had_logout_modal or ("login" in (page.url or "").lower()) or (await _safe_count(user_inp) > 0)
     if not needs_login:
         return False
 
@@ -1333,15 +1352,34 @@ async def _ensure_ak_backend_logged_in(
     if not ak_user or not ak_pass:
         raise RuntimeError("AK 后台登录态已过期且未配置账号：请在 .env 中设置 AK_USERNAME 与 AK_PASSWORD 后重试")
 
-    await user_inp.wait_for(state="visible", timeout=20000)
+    last_wait_err = None
+    for _ in range(3):
+        try:
+            await user_inp.wait_for(state="visible", timeout=20000)
+            last_wait_err = None
+            break
+        except Exception as exc:
+            last_wait_err = exc
+            if "Execution context was destroyed" in str(exc) or "navigation" in str(exc).lower():
+                await asyncio.sleep(1.0)
+                continue
+            raise
+    if last_wait_err is not None:
+        raise last_wait_err
+
     await _notify(on_progress, "AK_LOGIN", "执行 AK 后台自动登录...")
     await user_inp.fill(ak_user)
     await page.locator('input[placeholder*="密码"]').first.fill(ak_pass)
     await asyncio.sleep(0.8)
     await page.locator('button:has-text("登录")').first.click()
-    for _ in range(15):
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    except Exception:
+        pass
+    for _ in range(20):
         await asyncio.sleep(0.6)
-        if "login" not in (page.url or "").lower() and await page.locator('input[placeholder*="用户名"]').count() == 0:
+        cur_url = (page.url or "").lower()
+        if "login" not in cur_url and await _safe_count(page.locator('input[placeholder*="用户名"]')) == 0:
             break
     await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
     await asyncio.sleep(4)

@@ -830,7 +830,7 @@ def create_app(
                 )
                 stop_before_ak = (not is_stage2_resume) and (task.get("quote_source") == "auto_1688_confirm_pending")
                 auto_fetch_cost = (not is_stage2_resume) and (
-                    task.get("quote_source") in ("auto_1688_pending", "auto_1688_confirm_pending")
+                    task.get("quote_source") in ("auto_1688_pending", "auto_1688_calculated", "auto_1688_confirm_pending")
                     or (float(task.get("quote_usd") or 0) <= 0 and task.get("cost_cny") is None)
                 )
                 runner_kwargs: Dict[str, Any] = {
