@@ -990,6 +990,49 @@ class PipelineHelpersTests(unittest.TestCase):
                 finally:
                     page.goto = orig_goto
 
+                # Verify AK forced-logout modal ('强制登出 / 您的访问权限已过期') auto-clicks 确定 and logs back in
+                await page.set_content("""
+                    <!doctype html><html><body>
+                      <div id="logout-modal" class="arco-modal" style="display:block">
+                        <div>强制登出</div>
+                        <div>您的访问权限已过期,请重新登录</div>
+                        <button type="button" class="arco-btn-primary" onclick="
+                          document.getElementById('logout-modal').remove();
+                          document.getElementById('login-box').style.display='block';
+                        ">确定</button>
+                      </div>
+                      <div id="login-box" style="display:none">
+                        <input id="ak-u" placeholder="请输入用户名">
+                        <input id="ak-p" placeholder="请输入密码" type="password">
+                        <button type="button" onclick="
+                          window.__akReloggedIn = document.getElementById('ak-u').value + ':' + document.getElementById('ak-p').value;
+                          document.getElementById('login-box').remove();
+                        ">登录</button>
+                      </div>
+                    </body></html>
+                """)
+                orig_goto_ak = ak_publisher._goto_with_retry
+                orig_u, orig_p = os.environ.get("AK_USERNAME"), os.environ.get("AK_PASSWORD")
+                os.environ["AK_USERNAME"] = "ak_test_user"
+                os.environ["AK_PASSWORD"] = "ak_test_pass"
+                async def fake_ak_goto(_pg, _url, **_kw):
+                    return None
+                ak_publisher._goto_with_retry = fake_ak_goto
+                try:
+                    relogged = await ak_publisher._ensure_ak_backend_logged_in(page)
+                    self.assertTrue(relogged)
+                    self.assertEqual(await page.evaluate("() => window.__akReloggedIn"), "ak_test_user:ak_test_pass")
+                finally:
+                    ak_publisher._goto_with_retry = orig_goto_ak
+                    if orig_u is None:
+                        os.environ.pop("AK_USERNAME", None)
+                    else:
+                        os.environ["AK_USERNAME"] = orig_u
+                    if orig_p is None:
+                        os.environ.pop("AK_PASSWORD", None)
+                    else:
+                        os.environ["AK_PASSWORD"] = orig_p
+
                 await browser.close()
 
         asyncio.run(_run())

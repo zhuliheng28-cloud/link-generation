@@ -1294,6 +1294,61 @@ async def apply_ak_variant_prices(
     }
 
 
+async def _ensure_ak_backend_logged_in(
+    page,
+    on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
+) -> bool:
+    """
+    Handle AK backend session expiry transparently, including the Arco '强制登出 / 您的访问权限已过期'
+    modal overlay that stays on /product/product-management and blocks all clicks underneath.
+    Returns True if a re-login was performed.
+    """
+    forced_logout_re = re.compile(r"强制登出|访问权限已过期|请重新登录|登录已过期")
+    logout_modal = page.locator(".arco-modal:visible").filter(has_text=forced_logout_re).first
+    had_logout_modal = await logout_modal.count() > 0
+    if had_logout_modal:
+        await _notify(on_progress, "AK_LOGIN", "检测到 AK 后台权限过期（强制登出），正在点击确定并自动重新登录...")
+        ok_btn = logout_modal.locator('button:has-text("确定"), button:has-text("重新登录"), .arco-btn-primary').first
+        if await ok_btn.count() > 0:
+            try:
+                await ok_btn.click(timeout=8000)
+            except Exception:
+                await ok_btn.click(force=True, timeout=5000)
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if "login" in (page.url or "").lower() or await page.locator('input[placeholder*="用户名"]').count() > 0:
+                break
+        if "login" not in (page.url or "").lower() and await page.locator('input[placeholder*="用户名"]').count() == 0:
+            await _goto_with_retry(page, "https://ht-web.akdropshipping.com/login", timeout=45000)
+            await asyncio.sleep(2.5)
+
+    user_inp = page.locator('input[placeholder*="用户名"]').first
+    needs_login = had_logout_modal or ("login" in (page.url or "").lower()) or (await user_inp.count() > 0)
+    if not needs_login:
+        return False
+
+    load_local_env()
+    ak_user = os.getenv("AK_USERNAME", "").strip()
+    ak_pass = os.getenv("AK_PASSWORD", "").strip()
+    if not ak_user or not ak_pass:
+        raise RuntimeError("AK 后台登录态已过期且未配置账号：请在 .env 中设置 AK_USERNAME 与 AK_PASSWORD 后重试")
+
+    await user_inp.wait_for(state="visible", timeout=20000)
+    await _notify(on_progress, "AK_LOGIN", "执行 AK 后台自动登录...")
+    await user_inp.fill(ak_user)
+    await page.locator('input[placeholder*="密码"]').first.fill(ak_pass)
+    await asyncio.sleep(0.8)
+    await page.locator('button:has-text("登录")').first.click()
+    for _ in range(15):
+        await asyncio.sleep(0.6)
+        if "login" not in (page.url or "").lower() and await page.locator('input[placeholder*="用户名"]').count() == 0:
+            break
+    await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
+    await asyncio.sleep(4)
+    await _wait_table_loaded(page)
+    return True
+
+
 async def execute_ak_pipeline(
     mabang_product_title: str,
     custom_price: str = "9.99",
@@ -1343,28 +1398,14 @@ async def execute_ak_pipeline(
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
             # -------------------------------------------------------------
-            # 步骤 1: 登录与导航
+            # 步骤 1: 登录与导航（兼容 token 过期时的「强制登出」全屏弹窗）
             # -------------------------------------------------------------
             await _notify(on_progress, "AK_LOGIN", "正在打开 AK Dropshipping 后台...")
             await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
             await asyncio.sleep(5)
             await _wait_table_loaded(page)
 
-            if "login" in page.url or await page.locator('input[placeholder*="用户名"]').count() > 0:
-                load_local_env()
-                ak_user = os.getenv("AK_USERNAME", "").strip()
-                ak_pass = os.getenv("AK_PASSWORD", "").strip()
-                if not ak_user or not ak_pass:
-                    raise RuntimeError("AK 后台登录态已过期且未配置账号：请在 .env 中设置 AK_USERNAME 与 AK_PASSWORD 后重试")
-                await _notify(on_progress, "AK_LOGIN", "执行 AK 后台登录...")
-                await page.locator('input[placeholder*="用户名"]').fill(ak_user)
-                await page.locator('input[placeholder*="密码"]').fill(ak_pass)
-                await asyncio.sleep(0.8)
-                await page.locator('button:has-text("登录")').first.click()
-                await asyncio.sleep(5)
-                await _goto_with_retry(page, "https://ht-web.akdropshipping.com/product/product-management", timeout=45000)
-                await asyncio.sleep(5)
-                await _wait_table_loaded(page)
+            await _ensure_ak_backend_logged_in(page, on_progress=on_progress)
 
             # -------------------------------------------------------------
             # 步骤 2: 产品库同步

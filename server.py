@@ -1878,13 +1878,17 @@ async def run_server(host: str, port: int, headless_mabang: bool, headless_ak: b
     await site.start()
 
     lan_ips = detect_lan_ips()
+    host_local = socket.gethostname()
+    if not host_local.endswith(".local"):
+        host_local = f"{host_local}.local"
     print("\n============================================================")
     print("  Mac 中央协同服务端已启动 (UTF-8 / LAN 实时同步)")
     print("============================================================")
+    print(f"  Mac/Win 统一固定网址     : http://{host_local}:{port}")
     for ip in lan_ips:
-        print(f"  Windows 浏览器打开工作台 : http://{ip}:{port}")
+        print(f"  局域网 IP 备用地址       : http://{ip}:{port}")
         print(f"  Windows 客户端安装包下载 : http://{ip}:{port}/download/client.zip")
-    print(f"  本机调试地址             : http://127.0.0.1:{port}")
+    print(f"  本机调试地址             : http://localhost:{port}")
     print(f"  本地客户端同步目录       : {os.path.join(BASE_DIR, 'dist_client')}")
     mb_mode = "无头隐藏" if headless_mabang else "显示窗口"
     ak_mode = "无头隐藏" if headless_ak else "显示窗口"
