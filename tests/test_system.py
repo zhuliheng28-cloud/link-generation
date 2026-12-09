@@ -1079,14 +1079,16 @@ class PipelineHelpersTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(slot1, "Default", "Cookies")))
 
         asyncio.run(_check())
-        # Ensure pipeline_worker does not hijack app.<hash>.js with stale cached JS and defaults both browsers to headless
+        # Ensure pipeline_worker does not hijack app.<hash>.js with stale cached JS and defaults both browsers to headed (visible)
         import inspect
         pw_sig = inspect.signature(pipeline_worker.execute_mabang_pipeline)
-        self.assertIs(pw_sig.parameters["headless_mabang"].default, True)
-        self.assertIs(pw_sig.parameters["headless_ak"].default, True)
+        self.assertIs(pw_sig.parameters["headless_mabang"].default, False)
+        self.assertIs(pw_sig.parameters["headless_ak"].default, False)
+        ak_sig = inspect.signature(ak_publisher.execute_ak_pipeline)
+        self.assertIs(ak_sig.parameters["headless"].default, False)
         srv_sig = inspect.signature(server.create_app)
-        self.assertIs(srv_sig.parameters["headless_mabang"].default, True)
-        self.assertIs(srv_sig.parameters["headless_ak"].default, True)
+        self.assertIs(srv_sig.parameters["headless_mabang"].default, False)
+        self.assertIs(srv_sig.parameters["headless_ak"].default, False)
         with open(os.path.join(ROOT_DIR, "pipeline_worker.py"), encoding="utf-8") as f:
             pw_src = f.read()
         self.assertNotIn("app_cached.js", pw_src)
