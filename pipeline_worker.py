@@ -3,6 +3,7 @@ import math
 import os
 import random
 import re
+import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
@@ -426,14 +427,14 @@ async def _attempt_mabang_login(
                 await asyncio.sleep(1)
                 if not await _is_mabang_login_page(page):
                     await _notify(on_progress, "MABANG_OPEN", "马帮自动登录成功，正在跳转到数据采集页面...")
-                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=90000)
                     await asyncio.sleep(3)
                     return True
     except Exception:
         pass
 
     if not await _is_mabang_login_page(page):
-        await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+        await page.goto(collect_url, wait_until="domcontentloaded", timeout=90000)
         await asyncio.sleep(3)
         return True
 
@@ -449,7 +450,7 @@ async def _attempt_mabang_login(
         await asyncio.sleep(2)
         if not await _is_mabang_login_page(page):
             await _notify(on_progress, "MABANG_OPEN", "马帮登录成功，正在进入数据采集页面...")
-            await page.goto(collect_url, wait_until="domcontentloaded", timeout=45000)
+            await page.goto(collect_url, wait_until="domcontentloaded", timeout=90000)
             await asyncio.sleep(3)
             return True
     raise RuntimeError("等待马帮手动登录超时（180秒），请重试并在 Mac 窗口中完成登录")
@@ -785,6 +786,16 @@ def extract_item_cover_and_title(item: Optional[Dict[str, Any]]) -> Tuple[str, s
 
 
 _OFFER_LOCKS: Dict[str, asyncio.Lock] = {}
+_MABANG_LOGIN_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_mabang_login_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _MABANG_LOGIN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MABANG_LOGIN_LOCKS[loop] = lock
+    return lock
 
 
 def _get_offer_lock(key: str) -> asyncio.Lock:
@@ -1027,11 +1038,13 @@ async def _execute_mabang_pipeline_unlocked(
             last_nav_err = None
             for nav_try in range(2):
                 try:
-                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=60000)
+                    await page.goto(collect_url, wait_until="domcontentloaded", timeout=90000)
                     target_frame = None
-                    for _ in range(45):
+                    for _ in range(90):
                         if await _is_mabang_login_page(page):
-                            await _attempt_mabang_login(page, collect_url, headless_mabang, on_progress)
+                            async with _get_mabang_login_lock():
+                                if await _is_mabang_login_page(page):
+                                    await _attempt_mabang_login(page, collect_url, headless_mabang, on_progress)
                         for f in page.frames:
                             if "datagather" in f.url:
                                 target_frame = f
@@ -1046,9 +1059,9 @@ async def _execute_mabang_pipeline_unlocked(
                     cand_ta = target_frame.locator(
                         'textarea[placeholder*="批量采集商品链接"], textarea[placeholder*="请填写在线商品链接"], textarea'
                     ).first
-                    await cand_ta.wait_for(state="visible", timeout=45000)
+                    await cand_ta.wait_for(state="visible", timeout=90000)
                     collect_btn_ready = target_frame.locator('button:has-text("开始采集")').first
-                    await collect_btn_ready.wait_for(state="visible", timeout=25000)
+                    await collect_btn_ready.wait_for(state="visible", timeout=45000)
                     textarea = cand_ta
                     break
                 except Exception as exc:
