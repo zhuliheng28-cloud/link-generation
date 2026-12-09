@@ -1919,14 +1919,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Mac Central Collection & Quote Sync Server")
     parser.add_argument("--host", default=os.getenv("SERVER_HOST", "0.0.0.0"), help="Bind host (use 127.0.0.1 for local-only tests)")
     parser.add_argument("--port", type=int, default=int(os.getenv("SERVER_PORT", "8888")), help="Port number")
-    parser.add_argument("--headless-mabang", action="store_true", help="Run Mabang browser headless")
-    parser.add_argument("--headless-ak", action="store_true", help="Run AK browser headless")
-    parser.add_argument("--show-mabang", action="store_true", help="Show Mabang browser window (default)")
-    parser.add_argument("--show-ak", action="store_true", help="Show AK browser window (default)")
+    parser.add_argument("--headless-mabang", action="store_true", help="Run Mabang browser in headless hidden mode")
+    parser.add_argument("--headless-ak", action="store_true", help="Run AK browser in headless hidden mode")
+    parser.add_argument("--show-mabang", action="store_true", help="(Deprecated: Mabang is visible by default)")
+    parser.add_argument("--show-ak", action="store_true", help="(Deprecated: AK is visible by default)")
     args = parser.parse_args()
 
-    headless_mabang = bool(args.headless_mabang) and not bool(args.show_mabang)
-    headless_ak = bool(args.headless_ak) and not bool(args.show_ak)
+    headless_mabang = bool(args.headless_mabang) and not args.show_mabang
+    headless_ak = bool(args.headless_ak) and not args.show_ak
     try:
         asyncio.run(run_server(args.host, args.port, headless_mabang, headless_ak))
     except KeyboardInterrupt:
