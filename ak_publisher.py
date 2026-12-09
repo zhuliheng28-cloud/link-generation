@@ -1395,7 +1395,7 @@ async def execute_ak_pipeline(
     category: str = "自动判断",
     custom_weight_g: Optional[float] = None,
     variant_prices: Optional[List[Dict[str, Any]]] = None,
-    headless: bool = False,
+    headless: bool = True,
     on_progress: Optional[Callable[[str, str], Awaitable[None]]] = None,
     task_id: str = "",
     worker_slot: int = 0,
