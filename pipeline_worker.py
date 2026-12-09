@@ -3,6 +3,7 @@ import math
 import os
 import random
 import re
+import time
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -187,17 +188,36 @@ def translate_attr_name(name: str) -> str:
     return ascii_only if ascii_only else "Specification"
 
 
+_REMOTE_TRANS_COOLDOWN_UNTIL = 0.0
+_REMOTE_TRANS_FAIL_STREAK = 0
+
+
 def _best_effort_remote_translate(text: str) -> str:
+    global _REMOTE_TRANS_COOLDOWN_UNTIL, _REMOTE_TRANS_FAIL_STREAK
     if text in _TRANS_CACHE:
         return _TRANS_CACHE[text]
+    now = time.monotonic()
+    if now < _REMOTE_TRANS_COOLDOWN_UNTIL:
+        return ""
     try:
-        from deep_translator import GoogleTranslator
-        res = GoogleTranslator(source="auto", target="en").translate(text)
-        if res and not re.search(r"[\u4e00-\u9fff]", res):
-            _TRANS_CACHE[text] = res.strip()
-            return res.strip()
+        import requests
+        resp = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text},
+            timeout=(2.5, 4.0),
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                res = "".join(str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]).strip()
+                if res and not re.search(r"[\u4e00-\u9fff]", res):
+                    _REMOTE_TRANS_FAIL_STREAK = 0
+                    _TRANS_CACHE[text] = res
+                    return res
     except Exception:
-        pass
+        _REMOTE_TRANS_FAIL_STREAK += 1
+        if _REMOTE_TRANS_FAIL_STREAK >= 2:
+            _REMOTE_TRANS_COOLDOWN_UNTIL = time.monotonic() + 120.0
     return ""
 
 
@@ -1381,7 +1401,7 @@ async def _execute_mabang_pipeline_unlocked(
                 for opt_idx in range(num_opts):
                     inp = option_inputs.nth(opt_idx)
                     cur_val = await inp.input_value()
-                    trans_val = translate_option(cur_val, fallback_idx=opt_idx + 1)
+                    trans_val = await asyncio.to_thread(translate_option, cur_val, opt_idx + 1)
                     # Guarantee uniqueness across options in the same column
                     if trans_val in used_vals:
                         used_vals[trans_val] += 1
