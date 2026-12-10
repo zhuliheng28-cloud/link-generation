@@ -169,7 +169,12 @@ def _detect_image_extension(raw: bytes) -> Optional[str]:
     return None
 
 
-_FAKE_IP_VPN_NET = ipaddress.ip_network("198.18.0.0/15")
+_FAKE_IP_VPN_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("::ffff:198.18.0.0/111"),
+    ipaddress.ip_network("::ffff:0:198.18.0.0/111"),
+    ipaddress.ip_network("5368:6164:6f77:726f:636b:6574:f000::/104"),
+)
 
 
 def _is_forbidden_ip_str(ip_str: str, allow_fake_ip_vpn: bool = False) -> bool:
@@ -177,7 +182,7 @@ def _is_forbidden_ip_str(ip_str: str, allow_fake_ip_vpn: bool = False) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    if allow_fake_ip_vpn and addr.version == 4 and addr in _FAKE_IP_VPN_NET:
+    if allow_fake_ip_vpn and any(addr.version == net.version and addr in net for net in _FAKE_IP_VPN_NETS):
         return False
     return (
         addr.is_private

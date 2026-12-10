@@ -1730,6 +1730,11 @@ class ServerApiAndBrowserTests(AioHTTPTestCase):
         self.assertFalse(await server._validate_remote_image_host("http://host.local/a.jpg", allow_private_urls=False))
         self.assertTrue(server._is_forbidden_ip_str("198.18.0.32", allow_fake_ip_vpn=False))
         self.assertFalse(server._is_forbidden_ip_str("198.18.0.32", allow_fake_ip_vpn=True))
+        self.assertTrue(server._is_forbidden_ip_str("::ffff:0:c612:2a", allow_fake_ip_vpn=False))
+        self.assertFalse(server._is_forbidden_ip_str("::ffff:0:c612:2a", allow_fake_ip_vpn=True))
+        self.assertFalse(server._is_forbidden_ip_str("::ffff:198.18.0.42", allow_fake_ip_vpn=True))
+        self.assertTrue(server._is_forbidden_ip_str("::ffff:0:127.0.0.1", allow_fake_ip_vpn=True))
+        self.assertTrue(server._is_forbidden_ip_str("::ffff:192.168.1.5", allow_fake_ip_vpn=True))
         self.assertTrue(server._is_forbidden_ip_str("127.0.0.1", allow_fake_ip_vpn=True))
         self.assertTrue(server._is_forbidden_ip_str("192.168.1.5", allow_fake_ip_vpn=True))
 
