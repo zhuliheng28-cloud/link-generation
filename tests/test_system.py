@@ -389,6 +389,54 @@ class PipelineHelpersTests(unittest.TestCase):
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", out), f"Chinese leaked in {out}")
             self.assertTrue(len(out) > 0)
 
+        # Weight/size unit conversion (斤 -> kg, 身高 -> Height cm, 尺 -> Waist cm), never deleting or gluing numbers
+        self.assertEqual(pipeline_worker.translate_option("33（95-100斤）", 1, "Size"), "33 (47.5-50kg)")
+        self.assertEqual(pipeline_worker.translate_option("29（95-105斤）", 1, "Size"), "29 (47.5-52.5kg)")
+        self.assertEqual(pipeline_worker.translate_option("30（建议105-115斤）", 1, "Size"), "30 (52.5-57.5kg)")
+        self.assertEqual(pipeline_worker.translate_option("XL【推荐130-145斤穿】", 1, "Size"), "XL (65-72.5kg)")
+        self.assertEqual(pipeline_worker.translate_option("S（90斤以下）", 1, "Size"), "S (Under 45kg)")
+        self.assertEqual(pipeline_worker.translate_option("3XL（160斤以上）", 1, "Size"), "3XL (80kg+)")
+        self.assertEqual(pipeline_worker.translate_option("均码（80-130斤）", 1, "Size"), "One Size (40-65kg)")
+        self.assertEqual(pipeline_worker.translate_option("M（身高165-170 体重110-125斤）", 1, "Size"), "M (Height 165-170cm 55-62.5kg)")
+        self.assertEqual(pipeline_worker.translate_option("33（腰围2尺6 140-155斤）", 1, "Size"), "33 (Waist 87cm 70-77.5kg)")
+
+        # Expanded dictionary colors & column-aware color vs size handling
+        self.assertEqual(pipeline_worker.translate_option("杏色", 2, "Color"), "Apricot")
+        self.assertEqual(pipeline_worker.translate_option("藏青色", 2, "Color"), "Navy Blue")
+        self.assertEqual(pipeline_worker.translate_option("牛油果绿", 2, "Color"), "Avocado Green")
+        self.assertEqual(pipeline_worker.translate_option("莫兰迪雾霾灰", 2, "Color"), "Morandi Haze Grey")
+        self.assertEqual(pipeline_worker.translate_option("1号", 1, "Color"), "Color 1")
+        self.assertEqual(pipeline_worker.translate_option("38码", 1, "Size"), "Size 38")
+
+        # Multi-provider domestic fallback chain (Volcengine fails -> Youdao succeeds; all fail -> Option N, never pinyin)
+        orig_volc = pipeline_worker._translate_batch_volcengine
+        orig_yd = pipeline_worker._translate_batch_youdao_mobile
+        orig_bd = pipeline_worker._translate_single_baidu_sug
+        orig_ydd = pipeline_worker._translate_single_youdao_dict
+        orig_save = pipeline_worker._save_trans_cache_locked
+        orig_cache = dict(pipeline_worker._TRANS_CACHE)
+        try:
+            pipeline_worker._save_trans_cache_locked = lambda: None
+            pipeline_worker._TRANS_CACHE.pop("测试罕见色名甲", None)
+            pipeline_worker._TRANS_CACHE.pop("测试断网无解词", None)
+            pipeline_worker._translate_batch_volcengine = lambda texts: {}
+            pipeline_worker._translate_batch_youdao_mobile = lambda texts: {t: "Emerald Mist" for t in texts}
+            self.assertEqual(pipeline_worker.translate_option("测试罕见色名甲", 4, "Color"), "Emerald Mist")
+
+            pipeline_worker._TRANS_CACHE.pop("测试断网无解词", None)
+            pipeline_worker._translate_batch_youdao_mobile = lambda texts: {}
+            pipeline_worker._translate_single_baidu_sug = lambda t: ""
+            pipeline_worker._translate_single_youdao_dict = lambda t: ""
+            self.assertEqual(pipeline_worker.translate_option("测试断网无解词", 4, "Color"), "Option 4")
+        finally:
+            pipeline_worker._translate_batch_volcengine = orig_volc
+            pipeline_worker._translate_batch_youdao_mobile = orig_yd
+            pipeline_worker._translate_single_baidu_sug = orig_bd
+            pipeline_worker._translate_single_youdao_dict = orig_ydd
+            pipeline_worker._save_trans_cache_locked = orig_save
+            pipeline_worker._TRANS_CACHE.clear()
+            pipeline_worker._TRANS_CACHE.update(orig_cache)
+
         sku_prefix = pipeline_worker.get_product_initials("测试无线耳机", "Wireless Bluetooth Earbuds")
         self.assertTrue(1 <= len(sku_prefix) <= 5)
         self.assertTrue(sku_prefix.isascii() and sku_prefix.isupper())

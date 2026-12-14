@@ -1,9 +1,13 @@
 import asyncio
+import html as _html
+import json
 import math
 import os
 import random
 import re
+import threading
 import time
+import unicodedata
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -53,41 +57,139 @@ OPTION_TRANSLATIONS = {
 }
 
 WORD_MAP = {
-    # 颜色
+    # 基础与高频跨境电商颜色（优先长词精确匹配）
+    "深黑色": "Dark Black", "纯黑色": "Pure Black", "炭黑色": "Charcoal Black",
+    "炭黑": "Charcoal Black", "纯黑": "Pure Black", "亮黑": "Glossy Black",
+    "哑光黑": "Matte Black", "雾面黑": "Matte Black", "雅黑": "Matte Black", "磨砂黑": "Matte Black",
     "黑色": "Black", "黑": "Black",
+    "米白色": "Off White", "米白": "Off White", "乳白色": "Cream White", "乳白": "Cream White",
+    "奶白色": "Milk White", "奶白": "Milk White", "象牙白": "Ivory White", "象牙色": "Ivory",
+    "纯白色": "Pure White", "纯白": "Pure White", "本白色": "Natural White", "本白": "Natural White",
+    "漂白": "Bleached White", "珍珠白": "Pearl White", "月光白": "Moonlight White",
     "白色": "White", "白": "White",
+    "深灰色": "Dark Grey", "深灰": "Dark Grey", "浅灰色": "Light Grey", "浅灰": "Light Grey",
+    "炭灰色": "Charcoal Grey", "炭灰": "Charcoal Grey", "烟灰色": "Smoke Grey", "烟灰": "Smoke Grey",
+    "麻灰色": "Heather Grey", "麻灰": "Heather Grey", "花灰": "Heather Grey",
+    "银灰色": "Silver Grey", "银灰": "Silver Grey", "蓝灰色": "Blue Grey", "蓝灰": "Blue Grey",
+    "高级灰": "Stone Grey", "水泥灰": "Cement Grey", "铅灰": "Lead Grey",
+    "枪灰色": "Gun Grey", "枪灰": "Gun Grey", "枪黑色": "Gun Black", "枪黑": "Gun Black",
     "灰色": "Grey", "灰": "Grey",
-    "枪灰": "Gun Grey", "枪黑": "Gun Black",
-    "雅黑": "Matte Black", "磨砂黑": "Matte Black",
-    "本色": "Silver", "银色": "Silver", "银": "Silver",
-    "金色": "Gold", "金": "Gold", "玫瑰金": "Rose Gold",
-    "钢色": "Steel", "钢": "Steel", "白钢": "Silver Steel", "钛钢": "Titanium Steel",
-    "粉色": "Pink", "粉": "Pink", "肤色": "Nude",
-    "红色": "Red", "红": "Red", "蓝色": "Blue", "蓝": "Blue",
-    "绿色": "Green", "绿": "Green", "黄色": "Yellow", "黄": "Yellow",
-    "棕色": "Brown", "咖啡色": "Coffee", "卡其色": "Khaki",
-    "透明": "Clear", "米色": "Beige", "紫色": "Purple",
+    "藏青色": "Navy Blue", "藏青": "Navy Blue", "深藏青": "Dark Navy",
+    "藏蓝色": "Navy Blue", "藏蓝": "Navy Blue", "海军蓝": "Navy Blue",
+    "深蓝色": "Dark Blue", "深蓝": "Dark Blue", "浅蓝色": "Light Blue", "浅蓝": "Light Blue",
+    "宝蓝色": "Royal Blue", "宝蓝": "Royal Blue", "天蓝色": "Sky Blue", "天蓝": "Sky Blue",
+    "湖蓝色": "Lake Blue", "湖蓝": "Lake Blue", "孔雀蓝": "Peacock Blue",
+    "雾霾蓝": "Haze Blue", "牛仔蓝": "Denim Blue", "复古蓝": "Vintage Blue",
+    "水洗蓝": "Washed Blue", "冰蓝色": "Ice Blue", "冰蓝": "Ice Blue", "克莱因蓝": "Klein Blue",
+    "钴蓝色": "Cobalt Blue", "湛蓝": "Azure Blue", "海蓝": "Ocean Blue", "灰蓝": "Grey Blue",
+    "蓝色": "Blue", "蓝": "Blue",
+    "酒红色": "Wine Red", "酒红": "Wine Red", "枣红色": "Maroon", "枣红": "Maroon",
+    "砖红色": "Brick Red", "砖红": "Brick Red", "铁锈红": "Rust Red", "锈红": "Rust Red",
+    "暗红色": "Dark Red", "暗红": "Dark Red", "深红色": "Dark Red", "深红": "Dark Red",
+    "大红色": "Bright Red", "大红": "Bright Red", "正红色": "True Red", "正红": "True Red",
+    "中国红": "Crimson Red", "玫红色": "Rose Red", "玫红": "Rose Red", "紫红": "Magenta",
+    "西瓜红": "Watermelon Red", "珊瑚红": "Coral Red", "橘红色": "Orange Red", "橘红": "Orange Red",
+    "树莓红": "Raspberry Red", "车厘子红": "Cherry Red", "樱桃红": "Cherry Red",
+    "红色": "Red", "红": "Red",
+    "军绿色": "Army Green", "军绿": "Army Green", "墨绿色": "Dark Green", "墨绿": "Dark Green",
+    "深绿色": "Dark Green", "深绿": "Dark Green", "浅绿色": "Light Green", "浅绿": "Light Green",
+    "橄榄绿": "Olive Green", "牛油果绿": "Avocado Green", "薄荷绿": "Mint Green",
+    "抹茶绿": "Matcha Green", "草绿色": "Grass Green", "草绿": "Grass Green",
+    "豆绿色": "Bean Green", "豆绿": "Bean Green", "果绿色": "Apple Green", "果绿": "Apple Green",
+    "荧光绿": "Neon Green", "森林绿": "Forest Green", "松石绿": "Turquoise", "青绿色": "Teal",
+    "祖母绿": "Emerald Green", "孔雀绿": "Peacock Green", "灰绿": "Sage Green", "鼠尾草绿": "Sage Green",
+    "绿色": "Green", "绿": "Green", "青色": "Cyan", "青": "Cyan",
+    "姜黄色": "Ginger Yellow", "姜黄": "Ginger Yellow", "鹅黄色": "Pale Yellow", "鹅黄": "Pale Yellow",
+    "柠檬黄": "Lemon Yellow", "明黄色": "Bright Yellow", "明黄": "Bright Yellow",
+    "浅黄色": "Light Yellow", "浅黄": "Light Yellow", "深黄色": "Dark Yellow", "深黄": "Dark Yellow",
+    "土黄色": "Mustard Yellow", "土黄": "Mustard", "芥末黄": "Mustard Yellow",
+    "奶黄色": "Butter Yellow", "奶油黄": "Butter Yellow", "荧光黄": "Neon Yellow",
+    "黄色": "Yellow", "黄": "Yellow",
+    "橙红色": "Orange Red", "橙黄色": "Orange Yellow",
+    "橙色": "Orange", "橙": "Orange", "橘色": "Orange", "橘黄色": "Tangerine", "橘": "Orange",
+    "脏橘色": "Burnt Orange", "南瓜色": "Pumpkin Orange", "珊瑚橘": "Coral Orange",
+    "杏色": "Apricot", "浅杏色": "Light Apricot", "深杏色": "Dark Apricot", "杏": "Apricot",
+    "米黄色": "Cream Yellow", "米色": "Beige", "米杏色": "Beige Apricot",
+    "燕麦色": "Oatmeal", "燕麦": "Oatmeal", "奶茶色": "Milk Tea", "奶茶": "Milk Tea",
+    "卡其色": "Khaki", "浅卡其色": "Light Khaki", "浅卡其": "Light Khaki",
+    "深卡其色": "Dark Khaki", "深卡其": "Dark Khaki", "卡其": "Khaki",
+    "驼色": "Camel", "浅驼色": "Light Camel", "深驼色": "Dark Camel",
+    "焦糖色": "Caramel", "焦糖": "Caramel", "美拉德": "Caramel Brown",
+    "深棕色": "Dark Brown", "深棕": "Dark Brown", "浅棕色": "Light Brown", "浅棕": "Light Brown",
+    "红棕色": "Reddish Brown", "栗棕色": "Chestnut Brown", "栗色": "Chestnut",
+    "棕色": "Brown", "棕": "Brown",
+    "深咖啡色": "Dark Coffee", "深咖色": "Dark Coffee", "深咖": "Dark Coffee",
+    "浅咖啡色": "Light Coffee", "浅咖色": "Light Coffee", "浅咖": "Light Coffee",
+    "咖啡色": "Coffee", "咖啡": "Coffee", "咖色": "Coffee",
+    "巧克力色": "Chocolate", "巧克力": "Chocolate", "可可色": "Cocoa", "可可": "Cocoa",
+    "樱花粉": "Sakura Pink", "浅粉色": "Light Pink", "浅粉": "Light Pink",
+    "深粉色": "Dark Pink", "深粉": "Dark Pink", "裸粉色": "Nude Pink", "裸粉": "Nude Pink",
+    "藕粉色": "Dusty Pink", "藕粉": "Dusty Pink", "皮粉色": "Dusty Pink", "皮粉": "Dusty Pink",
+    "豆沙粉": "Mauve Pink", "水蜜桃粉": "Peach Pink", "蜜桃粉": "Peach Pink", "桃粉色": "Peach Pink",
+    "肉粉色": "Blush Pink", "芭比粉": "Hot Pink", "荧光粉": "Neon Pink", "粉红色": "Pink",
+    "粉色": "Pink", "粉": "Pink", "肤色": "Nude", "裸色": "Nude", "肉色": "Nude",
+    "香芋紫": "Taro Purple", "薰衣草紫": "Lavender", "淡紫色": "Lavender", "浅紫色": "Light Purple",
+    "浅紫": "Light Purple", "深紫色": "Dark Purple", "深紫": "Dark Purple",
+    "葡萄紫": "Grape Purple", "紫罗兰": "Violet", "丁香紫": "Lilac", "梅子色": "Plum",
+    "紫色": "Purple", "紫": "Purple",
+    "香槟金色": "Champagne Gold", "香槟金": "Champagne Gold", "香槟色": "Champagne", "香槟": "Champagne",
+    "玫瑰金色": "Rose Gold", "玫瑰金": "Rose Gold", "古铜色": "Bronze", "青铜色": "Bronze",
+    "古银色": "Antique Silver", "亮银色": "Bright Silver",
+    "本色": "Silver", "银白色": "Silver White", "银色": "Silver", "银": "Silver",
+    "金黄色": "Golden Yellow", "金色": "Gold", "金": "Gold",
+    "白钢": "Silver Steel", "钛钢": "Titanium Steel", "钢色": "Steel", "钢": "Steel",
+    "透明色": "Clear", "透明": "Clear", "磨砂透明": "Frosted Clear",
+    "渐变色": "Gradient", "渐变": "Gradient", "彩色": "Colorful", "七彩": "Rainbow",
+    "多色": "Multicolor", "混色": "Mixed Color", "拼色": "Colorblock", "撞色": "Contrast Color",
+    "主图色": "As Shown", "主图款": "As Shown", "图片色": "As Shown", "同款色": "As Shown",
+    "随机色": "Random Color", "颜色随机": "Random Color", "随机发": "Random", "随机": "Random",
+    # 图案/纹理/工艺
+    "豹纹": "Leopard", "斑马纹": "Zebra", "蛇纹": "Snakeskin", "鳄鱼纹": "Crocodile",
+    "雾霾灰": "Haze Grey", "莫兰迪": "Morandi", "荷叶边": "Ruffle",
+    "碎花": "Floral", "印花": "Print", "格纹": "Plaid", "格子": "Plaid", "棋盘格": "Checkerboard",
+    "条纹": "Striped", "波点": "Polka Dot", "迷彩": "Camouflage", "扎染": "Tie-Dye",
+    "刺绣": "Embroidered", "镂空": "Hollow Out", "蕾丝": "Lace", "网纱": "Mesh",
+    "拼接": "Patchwork", "纯色": "Solid", "水洗": "Washed", "做旧": "Distressed", "破洞": "Ripped",
+    "亮片": "Sequin", "闪钻": "Rhinestone", "满钻": "Full Diamond", "珍珠": "Pearl",
     # 宝石/材质
     "红宝石": "Red Gemstone", "蓝宝石": "Blue Gemstone", "绿宝石": "Green Gemstone",
-    "黑宝石": "Black Gemstone", "宝石": "Gemstone",
+    "黑宝石": "Black Gemstone", "宝石": "Gemstone", "锆石": "Zircon", "水晶": "Crystal",
     "304不锈钢": "304 Stainless", "不锈钢": "Stainless Steel", "硅胶": "Silicone",
-    "液态硅胶": "Liquid Silicone", "铝合金": "Aluminum", "纯棉": "Cotton", "皮革": "Leather",
+    "液态硅胶": "Liquid Silicone", "铝合金": "Aluminum", "合金": "Alloy",
+    "纯棉": "Cotton", "棉麻": "Cotton Linen", "亚麻": "Linen", "冰丝": "Ice Silk",
+    "真丝": "Silk", "雪纺": "Chiffon", "牛仔": "Denim", "针织": "Knit", "毛绒": "Plush",
+    "加绒加厚": "Fleece Thickened", "加绒": "Fleece Lined", "薄款": "Thin", "常规款": "Regular",
+    "厚款": "Thick", "四季款": "All-Season", "春秋款": "Spring/Autumn", "夏季款": "Summer", "冬季款": "Winter",
+    "皮革": "Leather", "真皮": "Genuine Leather", "磨砂": "Matte", "漆皮": "Patent Leather", "绒面": "Suede",
     # 款式与常见电商词
     "升级防滑款": "Upgraded Non-slip", "升级A款": "Upgraded A", "升级款": "Upgraded",
     "豪华防滑款": "Deluxe Non-slip", "豪华款": "Deluxe",
     "旗舰防滑款": "Flagship Non-slip", "经典防滑款": "Classic Non-slip", "经典款": "Classic",
     "基础款": "Basic", "标准款": "Standard", "加厚": "Thickened", "加大": "Large",
-    "加长": "Extended", "加高双杆": "High Double Rod", "加高带挂钩": "High w/ Hooks",
+    "加长": "Extended", "加宽": "Widened", "加高双杆": "High Double Rod", "加高带挂钩": "High w/ Hooks",
     "沥水篮带杆": "Drain Basket w/ Rod", "沥水篮": "Drain Basket",
-    "单只": "1Pc", "单个": "1Pc", "一对": "1 Pair", "两只": "2Pcs",
-    "套装": "Set", "礼盒装": "Gift Box", "散装": "Bulk",
-    "方形": "Square", "圆形": "Round", "复古": "Vintage", "时尚": "Fashion",
-    "男士": "Men", "女士": "Women", "男": "Men", "女": "Women", "通用": "Universal",
-    "均码": "One Size", "大号": "L", "中号": "M", "小号": "S", "特大号": "XL",
-    "度": "D",
+    "长袖": "Long Sleeve", "短袖": "Short Sleeve", "无袖": "Sleeveless",
+    "长裤": "Long Pants", "短裤": "Shorts", "九分裤": "Cropped Pants", "七分裤": "Capri Pants",
+    "高腰": "High Waist", "中腰": "Mid Waist", "低腰": "Low Waist",
+    "宽松": "Loose", "修身": "Slim", "连帽": "Hooded", "圆领": "Crew Neck", "V领": "V-Neck",
+    "单只": "1Pc", "单个": "1Pc", "单件": "1Pc", "一件": "1Pc", "一条": "1Pc",
+    "一对": "1 Pair", "一双": "1 Pair", "两只": "2Pcs", "两件": "2Pcs", "三件": "3Pcs",
+    "两件套": "2-Piece Set", "三件套": "3-Piece Set", "四件套": "4-Piece Set",
+    "套装": "Set", "礼盒装": "Gift Box", "散装": "Bulk", "独立装": "Individual Pack",
+    "方形": "Square", "圆形": "Round", "心形": "Heart", "复古": "Vintage", "时尚": "Fashion",
+    "男士": "Men", "女士": "Women", "男款": "Men", "女款": "Women",
+    "男": "Men", "女": "Women", "通用": "Universal", "男女同款": "Unisex",
+    "均码": "One Size", "通码": "One Size", "大号": "L", "中号": "M", "小号": "S", "特大号": "XL",
+    "大码": "Plus Size", "标准码": "Standard", "偏小一码": "Runs Small", "偏大一码": "Runs Large",
+    "款": "Style", "色": "", "度": "D",
 }
 
+TRANSLATION_CACHE_PATH = os.path.join(BASE_DIR, "data", "translation_cache.json")
 _TRANS_CACHE: Dict[str, str] = {}
+_TRANS_CACHE_LOADED = False
+_TRANS_CACHE_LOCK = threading.Lock()
+_PROVIDER_COOLDOWN_UNTIL: Dict[str, float] = {}
+_PROVIDER_FAIL_STREAK: Dict[str, int] = {}
 
 
 def detect_platform(url: str) -> str:
@@ -188,74 +290,500 @@ def translate_attr_name(name: str) -> str:
     return ascii_only if ascii_only else "Specification"
 
 
-_REMOTE_TRANS_COOLDOWN_UNTIL = 0.0
-_REMOTE_TRANS_FAIL_STREAK = 0
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_UPPER_KEEP_WORDS = {
+    "XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL", "4XL", "5XL", "6XL",
+    "USB", "LED", "UV", "PU", "PVC", "ABS", "TPU", "PC", "HD", "RGB", "BT", "EU", "US", "UK",
+}
+_UNIT_LOWER_RE = re.compile(r"^(\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?)(kg|cm|mm|ml|g|m|lb|oz)(\+?)$", re.IGNORECASE)
 
 
-def _best_effort_remote_translate(text: str) -> str:
-    global _REMOTE_TRANS_COOLDOWN_UNTIL, _REMOTE_TRANS_FAIL_STREAK
-    if text in _TRANS_CACHE:
-        return _TRANS_CACHE[text]
-    now = time.monotonic()
-    if now < _REMOTE_TRANS_COOLDOWN_UNTIL:
+def _load_trans_cache_locked() -> None:
+    global _TRANS_CACHE_LOADED
+    if _TRANS_CACHE_LOADED:
+        return
+    _TRANS_CACHE_LOADED = True
+    try:
+        if os.path.isfile(TRANSLATION_CACHE_PATH):
+            with open(TRANSLATION_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, str) and v.strip() and not _HAS_CJK_RE.search(v):
+                        _TRANS_CACHE.setdefault(k, v.strip())
+    except Exception:
+        pass
+
+
+def _save_trans_cache_locked() -> None:
+    try:
+        os.makedirs(os.path.dirname(TRANSLATION_CACHE_PATH), exist_ok=True)
+        tmp_path = f"{TRANSLATION_CACHE_PATH}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(_TRANS_CACHE, f, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, TRANSLATION_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _cache_get(key: str) -> Optional[str]:
+    with _TRANS_CACHE_LOCK:
+        _load_trans_cache_locked()
+        return _TRANS_CACHE.get(key)
+
+
+def _cache_put_many(mapping: Dict[str, str]) -> None:
+    if not mapping:
+        return
+    with _TRANS_CACHE_LOCK:
+        _load_trans_cache_locked()
+        changed = False
+        for k, v in mapping.items():
+            clean_v = str(v or "").strip()
+            if k and clean_v and not _HAS_CJK_RE.search(clean_v):
+                if _TRANS_CACHE.get(k) != clean_v:
+                    _TRANS_CACHE[k] = clean_v
+                    changed = True
+        if changed:
+            _save_trans_cache_locked()
+
+
+def _provider_available(name: str) -> bool:
+    return time.monotonic() >= _PROVIDER_COOLDOWN_UNTIL.get(name, 0.0)
+
+
+def _provider_mark_ok(name: str) -> None:
+    _PROVIDER_FAIL_STREAK[name] = 0
+
+
+def _provider_mark_fail(name: str) -> None:
+    streak = _PROVIDER_FAIL_STREAK.get(name, 0) + 1
+    _PROVIDER_FAIL_STREAK[name] = streak
+    if streak >= 3:
+        _PROVIDER_COOLDOWN_UNTIL[name] = time.monotonic() + 60.0
+
+
+def _smart_title_case(text: str) -> str:
+    """Title-case translated English while preserving units (kg/cm/mm), size codes (XL/2XL), and SKU codes (YR1302)."""
+    def _fix_tok(tok: str) -> str:
+        if not tok:
+            return tok
+        m_u = _UNIT_LOWER_RE.match(tok)
+        if m_u:
+            return f"{m_u.group(1)}{m_u.group(2).lower()}{m_u.group(3)}"
+        # Preserve parentheses/brackets wrapping a token, e.g. "(47.5-50kg)" or "(under"
+        m_wrap = re.match(r"^([(\[]+)(.*?)([)\],;:]+)?$", tok)
+        if m_wrap and (m_wrap.group(1) or m_wrap.group(3)):
+            lead, core, trail = m_wrap.group(1) or "", m_wrap.group(2) or "", m_wrap.group(3) or ""
+            return f"{lead}{_fix_tok(core)}{trail}"
+        if tok.upper() in _UPPER_KEEP_WORDS:
+            return tok.upper()
+        # Preserve alphanumeric SKU/model tokens with digits & uppercase (e.g. YR1302, 3D, 304)
+        if any(c.isdigit() for c in tok) and any(c.isupper() for c in tok):
+            return tok
+        if tok.lower() in ("w/", "and", "with", "of", "in", "for", "to"):
+            return tok.lower()
+        if "-" in tok and not re.match(r"^\d", tok):
+            return "-".join(_fix_tok(p) for p in tok.split("-"))
+        if tok[0].isalpha():
+            return tok[0].upper() + tok[1:]
+        return tok
+
+    parts = re.split(r"(\s+)", text.strip())
+    return "".join(_fix_tok(p) if not p.isspace() else " " for p in parts).strip()
+
+
+def _clean_remote_translation(raw: str) -> str:
+    txt = _html.unescape(str(raw or "")).strip()
+    txt = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", " ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip(" -_,;.")
+    if not txt or not re.search(r"[A-Za-z0-9]", txt):
+        return ""
+    return _smart_title_case(txt)
+
+
+def _translate_batch_volcengine(texts: List[str]) -> Dict[str, str]:
+    """Domestic Provider 1: ByteDance Volcengine (火山翻译) batch neural MT."""
+    if not texts or not _provider_available("volcengine"):
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        import requests
+        resp = requests.post(
+            "https://translate.volcengine.com/crx/translate/v1/",
+            headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+            json={"source_language": "zh", "target_language": "en", "text": "\n".join(texts)},
+            timeout=(4.0, 8.0),
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            tr = str(data.get("translation") or "")
+            lines = [ln.strip() for ln in tr.splitlines()]
+            if len(lines) == len(texts):
+                for src, dst in zip(texts, lines):
+                    cleaned = _clean_remote_translation(dst)
+                    if cleaned:
+                        out[src] = cleaned
+                if out:
+                    _provider_mark_ok("volcengine")
+                    return out
+        _provider_mark_fail("volcengine")
+    except Exception:
+        _provider_mark_fail("volcengine")
+    return out
+
+
+def _translate_batch_youdao_mobile(texts: List[str]) -> Dict[str, str]:
+    """Domestic Provider 2: Youdao (有道翻译) batch neural MT."""
+    if not texts or not _provider_available("youdao_m"):
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        import requests
+        resp = requests.post(
+            "https://m.youdao.com/translate",
+            headers={"User-Agent": "Mozilla/5.0"},
+            data={"inputtext": "\n".join(texts), "type": "ZH_CN2EN"},
+            timeout=(4.0, 8.0),
+        )
+        if resp.status_code == 200:
+            m = re.search(r'<ul\s+id="translateResult"[^>]*>(.*?)</ul>', resp.text, re.S)
+            if m:
+                inner = re.sub(r"</?li[^>]*>", "\n", m.group(1))
+                inner = re.sub(r"<[^>]+>", "", inner)
+                lines = [ln.strip() for ln in inner.splitlines() if ln.strip()]
+                if len(lines) == len(texts):
+                    for src, dst in zip(texts, lines):
+                        cleaned = _clean_remote_translation(dst)
+                        if cleaned:
+                            out[src] = cleaned
+                    if out:
+                        _provider_mark_ok("youdao_m")
+                        return out
+        _provider_mark_fail("youdao_m")
+    except Exception:
+        _provider_mark_fail("youdao_m")
+    return out
+
+
+def _translate_single_baidu_sug(text: str) -> str:
+    """Domestic Provider 3: Baidu Fanyi dictionary suggest (百度词典)."""
+    if not text or not _provider_available("baidu_sug"):
+        return ""
+    try:
+        import requests
+        resp = requests.post(
+            "https://fanyi.baidu.com/sug",
+            headers={"User-Agent": "Mozilla/5.0"},
+            data={"kw": text},
+            timeout=(3.0, 5.0),
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            for item in data.get("data") or []:
+                if str(item.get("k") or "").strip() == text:
+                    raw_v = str(item.get("v") or "").strip()
+                    # Strip POS prefixes like 'n. ', 'adj. ' and pick primary English meaning
+                    raw_v = re.sub(r"^(?:n|v|adj|adv|prep|conj)\.\s*", "", raw_v)
+                    first_seg = re.split(r"[;；,，/]", raw_v)[0].strip()
+                    cleaned = _clean_remote_translation(first_seg)
+                    if cleaned:
+                        _provider_mark_ok("baidu_sug")
+                        return cleaned
+        _provider_mark_fail("baidu_sug")
+    except Exception:
+        _provider_mark_fail("baidu_sug")
+    return ""
+
+
+def _translate_single_youdao_dict(text: str) -> str:
+    """Domestic Provider 4: Youdao dictionary suggest (有道词典)."""
+    if not text or not _provider_available("youdao_dict"):
         return ""
     try:
         import requests
         resp = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text},
-            timeout=(2.5, 4.0),
+            "https://dict.youdao.com/suggest",
+            params={"q": text, "num": 3, "doctype": "json"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(3.0, 5.0),
         )
         if resp.status_code == 200:
-            data = resp.json()
-            if isinstance(data, list) and data and isinstance(data[0], list):
-                res = "".join(str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]).strip()
-                if res and not re.search(r"[\u4e00-\u9fff]", res):
-                    _REMOTE_TRANS_FAIL_STREAK = 0
-                    _TRANS_CACHE[text] = res
-                    return res
+            entries = (resp.json().get("data") or {}).get("entries") or []
+            for ent in entries:
+                if str(ent.get("entry") or "").strip() == text:
+                    raw_exp = str(ent.get("explain") or "").strip()
+                    raw_exp = re.sub(r"^(?:n|v|adj|adv|prep|conj)\.\s*", "", raw_exp)
+                    first_seg = re.split(r"[;；,，/]", raw_exp)[0].strip()
+                    cleaned = _clean_remote_translation(first_seg)
+                    if cleaned:
+                        _provider_mark_ok("youdao_dict")
+                        return cleaned
+        _provider_mark_fail("youdao_dict")
     except Exception:
-        _REMOTE_TRANS_FAIL_STREAK += 1
-        if _REMOTE_TRANS_FAIL_STREAK >= 2:
-            _REMOTE_TRANS_COOLDOWN_UNTIL = time.monotonic() + 120.0
+        _provider_mark_fail("youdao_dict")
     return ""
 
 
-def translate_option(val: str, fallback_idx: int = 1) -> str:
-    """变体属性项翻译，严格保证 100% 纯英文无中文残留"""
-    val = (val or "").strip()
-    if val in OPTION_TRANSLATIONS:
-        return OPTION_TRANSLATIONS[val]
+def _batch_remote_translate(texts: List[str]) -> Dict[str, str]:
+    """Translate a list of Chinese option strings reliably via domestic providers (Volcengine -> Youdao -> Baidu/Youdao Dict)."""
+    unique: List[str] = []
+    seen = set()
+    resolved: Dict[str, str] = {}
+    for t in texts:
+        k = (t or "").strip()
+        if not k or not _HAS_CJK_RE.search(k) or k in seen:
+            continue
+        seen.add(k)
+        cached = _cache_get(k)
+        if cached:
+            resolved[k] = cached
+        else:
+            unique.append(k)
 
-    m_lh = re.search(r"老花(?:贴片)?\+(\d+)度?", val)
-    if m_lh:
-        deg = int(m_lh.group(1))
-        return f"Reading Patch +{deg/100:.2f}D"
+    if not unique:
+        return resolved
 
-    m_js = re.search(r"近视(?:贴片)?\-(\d+)度?", val)
-    if m_js:
-        deg = int(m_js.group(1))
-        return f"Myopia Patch -{deg/100:.2f}D"
+    newly_learned: Dict[str, str] = {}
+    for start in range(0, len(unique), 20):
+        chunk = unique[start:start + 20]
+        got = _translate_batch_volcengine(chunk)
+        newly_learned.update(got)
+        missing = [x for x in chunk if x not in got]
+        if missing:
+            got2 = _translate_batch_youdao_mobile(missing)
+            newly_learned.update(got2)
+            missing = [x for x in missing if x not in got2]
+        # Single-item retry if batch line count mismatched or only 1-2 items failed
+        for item in missing:
+            res = ""
+            if len(chunk) > 1:
+                single_v = _translate_batch_volcengine([item])
+                res = single_v.get(item, "")
+                if not res:
+                    single_y = _translate_batch_youdao_mobile([item])
+                    res = single_y.get(item, "")
+            if not res:
+                res = _translate_single_baidu_sug(item)
+            if not res:
+                res = _translate_single_youdao_dict(item)
+            if res:
+                newly_learned[item] = res
 
-    m_size = re.search(r"^(?:美围|美号)?\s*#?\s*(\d+(?:\.\d+)?)\s*(?:号|码|#)?$", val)
-    if m_size and (any(k in val for k in ("号", "码", "#", "美")) or val.isdigit()):
-        return f"Size {m_size.group(1)}"
+    if newly_learned:
+        _cache_put_many(newly_learned)
+        resolved.update(newly_learned)
+    return resolved
 
-    res = val.replace("【", "").replace("】", " - ")
+
+def _best_effort_remote_translate(text: str) -> str:
+    k = (text or "").strip()
+    if not k:
+        return ""
+    cached = _cache_get(k)
+    if cached:
+        return cached
+    got = _batch_remote_translate([k])
+    return got.get(k, "")
+
+
+def _fmt_kg(jin_val: float) -> str:
+    kg = round(jin_val * 0.5, 2)
+    return f"{kg:g}"
+
+
+def _convert_cn_measurements(text: str) -> str:
+    """
+    Normalize full-width punctuation and convert Chinese weight/size hints (斤/公斤/厘米/身高/尺)
+    into clean international metric units (kg/cm/mm/g) WITHOUT deleting weight info or gluing numbers.
+    """
+    if not text:
+        return ""
+    # Normalize full-width digits/letters/parentheses/dashes BEFORE any regex or CJK handling
+    s = unicodedata.normalize("NFKC", text)
+    # Normalize Chinese punctuation & range separators
+    s = s.replace("【", "(").replace("】", ")").replace("[", "(").replace("]", ")")
+    s = s.replace("—", "-").replace("–", "-").replace("～", "-").replace("~", "-")
+    s = s.replace("，", ", ").replace("、", ", ").replace("。", " ").replace("；", "; ")
+    # Ensure a space before '(' when glued to a preceding size/word (e.g. '33(95-100斤)' -> '33 (95-100斤)')
+    s = re.sub(r"([A-Za-z0-9\u4e00-\u9fff])\(", r"\1 (", s)
+    s = re.sub(r"\)([A-Za-z0-9\u4e00-\u9fff])", r") \1", s)
+
+    # 1. Chinese waist '尺' (1 尺 = 33.33cm), e.g. '腰围2尺6' / '2尺3' / '2.4尺'
+    def _repl_chi(m: re.Match) -> str:
+        prefix = "Waist " if m.group(1) else ""
+        if m.group(3):
+            chi = float(f"{m.group(2)}.{m.group(3)}")
+        else:
+            chi = float(m.group(2))
+        cm = int(round(chi * 33.3333))
+        return f" {prefix}{cm}cm "
+
+    s = re.sub(r"(腰围\s*)?(\d+(?:\.\d+)?)尺(\d)?", _repl_chi, s)
+
+    # 2. Height hints: '身高165-175cm' / '身高165-175厘米' / '身高165-175'
+    def _repl_height(m: re.Match) -> str:
+        rng = re.sub(r"\s*[至到-]\s*", "-", m.group(1))
+        return f" Height {rng}cm "
+
+    s = re.sub(
+        r"(?:建议|推荐|适合)?\s*身高\s*(\d+(?:\.\d+)?(?:\s*[-至到]\s*\d+(?:\.\d+)?)?)\s*(?:cm|CM|厘米|公分)?(?:左右)?",
+        _repl_height,
+        s,
+    )
+
+    # 3. Weight ranges in 斤 -> kg (1 斤 = 0.5 kg), e.g. '建议95-100斤' -> '47.5-50kg'
+    s = re.sub(
+        r"(?:建议|推荐|适合|约|大概|体重|拍)?\s*(\d+(?:\.\d+)?)\s*[-至到]\s*(\d+(?:\.\d+)?)\s*市?斤(?:左右|以内|以下|可穿|合适|穿)?",
+        lambda m: f" {_fmt_kg(float(m.group(1)))}-{_fmt_kg(float(m.group(2)))}kg ",
+        s,
+    )
+    # 4. Upper-bound 斤 -> Under Xkg, e.g. '90斤以下' / '90斤以内' -> 'Under 45kg'
+    s = re.sub(
+        r"(?:建议|推荐|适合|体重)?\s*(\d+(?:\.\d+)?)\s*市?斤\s*(?:以内|以下|之内|内)(?:可穿|合适|穿)?",
+        lambda m: f" Under {_fmt_kg(float(m.group(1)))}kg ",
+        s,
+    )
+    # 5. Lower-bound 斤 -> Xkg+, e.g. '160斤以上' -> '80kg+'
+    s = re.sub(
+        r"(?:建议|推荐|适合|体重)?\s*(\d+(?:\.\d+)?)\s*市?斤\s*(?:以上|起)(?:可穿|合适|穿)?",
+        lambda m: f" {_fmt_kg(float(m.group(1)))}kg+ ",
+        s,
+    )
+    # 6. Single weight in 斤 -> Xkg, e.g. '约120斤' -> '60kg'
+    s = re.sub(
+        r"(?:建议|推荐|适合|约|大概|体重)?\s*(\d+(?:\.\d+)?)\s*市?斤(?:左右|可穿|合适|穿)?",
+        lambda m: f" {_fmt_kg(float(m.group(1)))}kg ",
+        s,
+    )
+
+    # 7. Chinese metric units: 公斤/千克/厘米/公分/毫米/毫升/克
+    s = re.sub(
+        r"(?:建议|推荐|适合|约|体重)?\s*(\d+(?:\.\d+)?)\s*[-至到]\s*(\d+(?:\.\d+)?)\s*(?:公斤|千克|kg|KG)(?:左右|以内|以下|可穿|穿)?",
+        r" \1-\2kg ",
+        s,
+    )
+    s = re.sub(
+        r"(?:建议|推荐|适合|体重)?\s*(\d+(?:\.\d+)?)\s*(?:公斤|千克)(?:以内|以下|之内|内)",
+        r" Under \1kg ",
+        s,
+    )
+    s = re.sub(
+        r"(?:建议|推荐|适合|体重)?\s*(\d+(?:\.\d+)?)\s*(?:公斤|千克)(?:以上|起)",
+        r" \1kg+ ",
+        s,
+    )
+    s = re.sub(r"(?:建议|推荐|适合|约|体重)?\s*(\d+(?:\.\d+)?)\s*(?:公斤|千克)", r" \1kg ", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*(?:厘米|公分)", r"\1cm", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*毫米", r"\1mm", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*毫升", r"\1ml", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*克(?![莱拉])", r"\1g", s)
+
+    # Clean redundant '码' immediately following standard size codes when accompanied by weight/parentheses, e.g. '29码 (47.5-52.5kg)' -> '29 (47.5-52.5kg)'
+    s = re.sub(r"\b((?:[2-6]?X{1,3}L|XS|S|M|L|\d{2}(?:\.\d+)?))码(?=\s*\(|\s*$)", r"\1", s, flags=re.IGNORECASE)
+    # Remove leftover bare filler prefixes right inside weight parentheses like '(建议 47.5-50kg)'
+    s = re.sub(r"\(\s*(?:建议|推荐|适合|体重)\s+", "(", s)
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _apply_word_map(text: str) -> str:
+    res = text
     for k in sorted(WORD_MAP.keys(), key=len, reverse=True):
         if k in res:
-            res = res.replace(k, f" {WORD_MAP[k]} ")
+            rep = WORD_MAP[k]
+            res = res.replace(k, f" {rep} " if rep else " ")
+    return res
 
-    # If Chinese still remains, try best-effort translator before stripping CJK
-    if re.search(r"[\u4e00-\u9fff]", res):
-        remote = _best_effort_remote_translate(val)
-        if remote:
-            res = remote
 
-    res = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", "", res)
-    res = re.sub(r"[，。！？、【】（）]", " ", res)
-    res = re.sub(r"\s+", " ", res).strip(" -_")
-    return res if res else f"Option {fallback_idx}"
+def _prepare_option_for_translation(val: str, attr_name: str = "") -> Tuple[Optional[str], str]:
+    """
+    Return (direct_result, normalized_text_for_lookup).
+    If direct_result is not None, no dictionary/remote translation is needed.
+    """
+    raw = (val or "").strip()
+    if not raw:
+        return "", ""
+    if raw in OPTION_TRANSLATIONS:
+        return OPTION_TRANSLATIONS[raw], raw
+
+    m_lh = re.search(r"老花(?:贴片)?\+(\d+)度?", raw)
+    if m_lh:
+        deg = int(m_lh.group(1))
+        return f"Reading Patch +{deg/100:.2f}D", raw
+
+    m_js = re.search(r"近视(?:贴片)?\-(\d+)度?", raw)
+    if m_js:
+        deg = int(m_js.group(1))
+        return f"Myopia Patch -{deg/100:.2f}D", raw
+
+    is_color_col = (attr_name or "").strip().lower() in ("color", "colour", "style")
+    m_size = re.search(r"^(?:美围|美号|色号)?\s*#?\s*(\d+(?:\.\d+)?)\s*(?:号|码|#)?$", raw)
+    if m_size:
+        if is_color_col and not any(k in raw for k in ("码", "美围", "美号")):
+            return f"Color {m_size.group(1)}", raw
+        if any(k in raw for k in ("号", "码", "#", "美")) or raw.isdigit():
+            return f"Size {m_size.group(1)}", raw
+
+    # Handle leading decorative Chinese brackets like '【豪华防滑款】沥水篮-枪灰' without turning them into '(...)'
+    if raw.startswith("【") and "】" in raw:
+        inner_head = raw[1:raw.index("】")]
+        if not re.search(r"\d+\s*(?:斤|公斤|kg|cm|厘米|码)", inner_head, re.IGNORECASE):
+            raw = raw.replace("【", "", 1).replace("】", " - ", 1)
+
+    converted = _convert_cn_measurements(raw)
+    if not _HAS_CJK_RE.search(converted):
+        cleaned = re.sub(r"\(\s*\)", "", converted)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" -_")
+        return cleaned, converted
+
+    return None, converted
+
+
+def pretranslate_options(values: List[str], attr_name: str = "") -> None:
+    """Batch pre-translate all uncached Chinese option values in a column with 1 domestic API request."""
+    need_remote: List[str] = []
+    for raw in values or []:
+        direct, converted = _prepare_option_for_translation(raw, attr_name=attr_name)
+        if direct is not None or not converted:
+            continue
+        dict_res = _apply_word_map(converted)
+        if _HAS_CJK_RE.search(dict_res):
+            need_remote.append(converted)
+    if need_remote:
+        _batch_remote_translate(need_remote)
+
+
+def translate_option(val: str, fallback_idx: int = 1, attr_name: str = "") -> str:
+    """
+    变体属性项翻译，严格保证 100% 纯英文无中文残留：
+    1. 完整保留并换算国内体重/尺码单位（如 33（95-100斤）-> 33 (47.5-50kg)），绝不吞掉或粘连数字；
+    2. 优先走 200+ 词跨境电商专业词典；
+    3. 词典未完全覆盖时走多源国内稳定翻译（火山翻译 -> 有道翻译 -> 百度词典 -> 有道词典）并落盘缓存；
+    4. 严禁拼音兜底，仅当全部翻译源都不可用且无有效英文时才回退 Option N。
+    """
+    direct, converted = _prepare_option_for_translation(val, attr_name=attr_name)
+    if direct is not None:
+        return direct if direct else f"Option {fallback_idx}"
+
+    dict_res = _apply_word_map(converted)
+    if not _HAS_CJK_RE.search(dict_res):
+        res = dict_res
+    else:
+        remote = _best_effort_remote_translate(converted)
+        res = remote if remote else dict_res
+
+    res = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]", " ", res)
+    res = re.sub(r"\(\s*\)", "", res)
+    res = re.sub(r"\(\s+", "(", res)
+    res = re.sub(r"\s+\)", ")", res)
+    res = re.sub(r"\s*,\s*", ", ", res)
+    res = re.sub(r"\s+", " ", res).strip(" -_,;")
+    if not res or not re.search(r"[A-Za-z0-9]", res):
+        return f"Option {fallback_idx}"
+    return _smart_title_case(res)
 
 
 LOGIN_FATAL_KEYWORDS = (
@@ -1397,11 +1925,16 @@ async def _execute_mabang_pipeline_unlocked(
 
                 option_inputs = dialog.locator('input[placeholder="请输入新的属性项名称"]')
                 num_opts = await option_inputs.count()
-                used_vals: Dict[str, int] = {}
+                raw_vals: List[str] = []
                 for opt_idx in range(num_opts):
+                    raw_vals.append(await option_inputs.nth(opt_idx).input_value())
+                await asyncio.to_thread(pretranslate_options, raw_vals, translated_attr_name)
+                used_vals: Dict[str, int] = {}
+                for opt_idx, cur_val in enumerate(raw_vals):
                     inp = option_inputs.nth(opt_idx)
-                    cur_val = await inp.input_value()
-                    trans_val = await asyncio.to_thread(translate_option, cur_val, opt_idx + 1)
+                    trans_val = await asyncio.to_thread(
+                        translate_option, cur_val, opt_idx + 1, translated_attr_name
+                    )
                     # Guarantee uniqueness across options in the same column
                     if trans_val in used_vals:
                         used_vals[trans_val] += 1
